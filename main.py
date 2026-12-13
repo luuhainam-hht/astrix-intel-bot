@@ -1,10 +1,7 @@
 import asyncio
 import contextlib
 import time
-import base64
-import html
 from logging.handlers import RotatingFileHandler
-from urllib.parse import urlsplit, parse_qs
 import re
 import secrets
 import csv
@@ -31,7 +28,6 @@ load_dotenv(APP / '.env')
 ROOT = Path(os.getenv('ASTRIX_DATA_DIR', str(APP / 'data'))).resolve()
 ROOT.mkdir(parents=True, exist_ok=True)
 CLOUD = bool(os.getenv('RENDER'))
-WEB_URL = os.getenv('RENDER_EXTERNAL_URL') or 'http://127.0.0.1:8765'
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('astrix')
@@ -100,8 +96,8 @@ async def main():
     bot = Bot(os.environ['BOT_TOKEN'])
     dp = Dispatcher()
     session = os.getenv('TG_STRING_SESSION')
-    if CLOUD and (not session or not os.getenv('ASTRIX_WEB_PASSWORD')):
-        raise RuntimeError('Cloud requires TG_STRING_SESSION and ASTRIX_WEB_PASSWORD')
+    if CLOUD and not session:
+        raise RuntimeError('Cloud requires TG_STRING_SESSION')
     client = TelegramClient(StringSession(session) if session else str(ROOT / 'astrix'), int(os.environ['TG_API_ID']), os.environ['TG_API_HASH'], auto_reconnect=True, connection_retries=5, retry_delay=3)
     ai = genai.Client(api_key=os.environ['GEMINI_API_KEY'], http_options=types.HttpOptions(timeout=25000)).aio if os.getenv('GEMINI_API_KEY') else None
     db = sqlite3.connect(ROOT / 'intel.db')
@@ -123,7 +119,6 @@ async def main():
     db.commit()
     cfg.setdefault("category_scores", {})
     cfg.setdefault("backup_keep", 14)
-    cfg.setdefault("web_dashboard", True)
     cfg.setdefault("profiles", {})
     ai_state = {"failures": 0, "until": 0.0}
     cfg.setdefault('rd_mode', False)
@@ -218,7 +213,7 @@ async def main():
         allowed.clear()
         allowed.update(new)
     def menu():
-        rows = [[('🔥 Tin mới','latest'),('📊 Thống kê','stats')],[('📡 Nhóm theo dõi','groups'),('📋 Danh sách nhóm','listgroups')],[('➕ Thêm nhóm hàng loạt','addall'),('🗑 Xóa nhóm hàng loạt','clearall')],[('🔑 Từ khóa','keywords'),('⚙ Cài đặt','settings')],[('🔔 Thông báo','alerts'),('🤖 AI','ai')],[('⭐ Tin đã lưu','saved'),('📚 Danh mục','categories')],[('🖥 Hệ thống','health'),('❓ Trợ giúp','help')],[('📅 Báo cáo','report'),('💾 Sao lưu','backup')],[('🧪 Kiểm tra Gemini','testai'),('📤 Xuất CSV','export')],[('📈 Hạn mức','quota'),('🔄 Báo cáo tự động','daily')],[('🔎 Chẩn đoán','diagnose'),('🌙 Giờ yên lặng','quiet')],[('🚫 Từ khóa loại trừ','blocklist'),('Dashboard web','web')]]
+        rows = [[('🔥 Tin mới','latest'),('📊 Thống kê','stats')],[('📡 Nhóm theo dõi','groups'),('📋 Danh sách nhóm','listgroups')],[('➕ Thêm nhóm hàng loạt','addall'),('🗑 Xóa nhóm hàng loạt','clearall')],[('🔑 Từ khóa','keywords'),('⚙ Cài đặt','settings')],[('🔔 Thông báo','alerts'),('🤖 AI','ai')],[('⭐ Tin đã lưu','saved'),('📚 Danh mục','categories')],[('🖥 Hệ thống','health'),('❓ Trợ giúp','help')],[('📅 Báo cáo','report'),('💾 Sao lưu','backup')],[('🧪 Kiểm tra Gemini','testai'),('📤 Xuất CSV','export')],[('📈 Hạn mức','quota'),('🔄 Báo cáo tự động','daily')],[('🔎 Chẩn đoán','diagnose'),('🌙 Giờ yên lặng','quiet')],[('🚫 Từ khóa loại trừ','blocklist'),('Quản trị thành viên','admincenter')]]
         rows += [[("Báo cáo tuần", "week"), ("Báo cáo tháng", "month")], [("Hồ sơ bộ lọc", "profiles")]]
         rows += [[("Kiểm tra database", "integrity"), ("Phiên bản", "version")], [("Quản lý từ khóa", "kw:0"), ("Về trang chính", "home")]]
         rows += [[("Quản lý nhóm", "gm:0"), ("Tình trạng máy", "system")]]
@@ -339,6 +334,117 @@ async def main():
     def diagnostics():
         cooldown = max(0, int(ai_state["until"] - time.monotonic()))
         return f"Gemini nghỉ sau lỗi: {cooldown}s\n" + '\n'.join([f"Nhóm đã kết nối: {len(allowed)}/{len(cfg['groups'])}", f"Hàng đợi: {queue.qsize()}/{queue.maxsize}", f"Gemini: {usage()}/{cfg['daily_limit']}"] + [f"{label}: {counters[key]}" for key,label in [('received','Đã nhận'),('matched','Khớp từ khóa'),('spam','Loại trừ'),('commercial','Bài bán hàng đã bỏ qua'),('duplicate','Trùng'),('dropped','Quá tải'),('rejected','Không được phân loại'),('errors','Lỗi AI'),('saved','Đã lưu')]])
+    from access_v20 import Access
+    access = Access(db, owner)
+    public_commands = ('start','menu','help','latest','search','saved','save','unsave','version','profile','request','grouprequest','groupid','license','pending','approve','reject','ban','unban','setrole','approvegroup','revokegroup','users','publish','unpublish','audit','admin','groupusers','userstats')
+    admin_commands = {'pending','approve','reject','ban','unban','setrole','approvegroup','revokegroup','users','publish','unpublish','audit','admin','groupusers','userstats'}
+    # Only owner-reviewed, authorized summaries are visible to other users.
+    def public_menu():
+        return 'ASTRIX V20.1 | Kiến thức được duyệt\n/latest - Tin mới\n/search từ khóa\n/save ID | /saved | /unsave ID\n/profile | /license | /version'
+    def admin_text(role):
+        text = 'TRUNG TÂM QUẢN TRỊ TELEGRAM\n/pending — Chờ duyệt\n/users — Thành viên\n/groupusers — Nhóm sử dụng\n/userstats — Thống kê quyền\n/approve ID | /reject ID\n/approvegroup ID | /revokegroup ID'
+        if role in ('owner','admin'): text += '\n/ban ID | /unban ID'
+        if role == 'owner': text += '\n/setrole ID admin|manager|user\n/publish ID | /unpublish ID\n/audit | /license\n/menu — Cấu hình hệ thống\n/configcheck | /backup | /dbcheck'
+        return text
+    @dp.message(Command(*public_commands), F.from_user)
+    async def multi(m: Message):
+        uid=m.from_user.id
+        cmd,*args=(m.text or '').split(maxsplit=1)
+        cmd=cmd.split('@')[0].lstrip('/').lower(); arg=args[0].strip() if args else ''
+        private=m.chat.type=='private'
+        group=m.chat.type in ('group','supergroup')
+        if not private and not group: return
+        if m.from_user.is_bot or m.sender_chat: return
+        role=access.role(uid)
+        # Preserve all original owner-only handlers and buttons.
+        if private and uid==owner and cmd in {'start','menu','help','latest','search','saved','save','unsave','version','profile'}:
+            from aiogram.dispatcher.event.bases import SkipHandler
+            raise SkipHandler()
+        if not access.rate(uid, 30 if role=='owner' else 10): return
+        if cmd=='license':
+            await m.answer('Astrix Intel Bot V20.1 | Quản lý: Owner do triển khai chỉ định. Quyền sử dụng do ban quản trị duyệt. Tôn trọng bản quyền và không chia sẻ nội dung nguồn khi chưa được phép.'); return
+        if cmd=='groupid' and group:
+            await m.answer(f'ID nhóm: {m.chat.id}'); return
+        if cmd=='grouprequest' and group:
+            try: member=await bot.get_chat_member(m.chat.id,uid)
+            except Exception: return
+            if member.status not in ('administrator','creator'):
+                await m.answer('Chỉ quản trị viên Telegram của nhóm được gửi yêu cầu.'); return
+            if access.group_request(m.chat.id,uid):
+                with contextlib.suppress(Exception): await bot.send_message(owner,f'Yêu cầu nhóm {m.chat.id}\n/approvegroup {m.chat.id} | /revokegroup {m.chat.id}')
+            await m.answer('Nhóm đã được duyệt.' if access.group_ok(m.chat.id) else 'Yêu cầu nhóm đang chờ quản trị bot xử lý.'); return
+        if cmd in admin_commands:
+            if not private or role not in ('owner','admin','manager'): return
+            if cmd=='admin':
+                await m.answer(admin_text(role)); return
+            if cmd=='groupusers':
+                await m.answer('Nhóm sử dụng bot:\n'+('\n'.join(f'{i} | {st}' for i,st in db.execute('SELECT id,status FROM v20_groups ORDER BY id LIMIT 50')) or 'Chưa có nhóm')); return
+            if cmd=='userstats':
+                rows=db.execute('SELECT status,role,count(*) FROM v20_users GROUP BY status,role').fetchall()
+                await m.answer('Thống kê quyền:\n'+('\n'.join(f'{st} | {r}: {n}' for st,r,n in rows) or 'Chưa có thành viên')); return
+            if cmd=='pending':
+                rows=db.execute("SELECT id FROM v20_users WHERE status='pending' LIMIT 30").fetchall(); groups=db.execute("SELECT id FROM v20_groups WHERE status='pending' LIMIT 30").fetchall()
+                await m.answer('Chờ duyệt người dùng:\n'+('\n'.join(str(x[0]) for x in rows) or 'Không có')+'\nChờ duyệt nhóm:\n'+('\n'.join(str(x[0]) for x in groups) or 'Không có')); return
+            if cmd=='users':
+                await m.answer('\n'.join(f'{i} | {s} | {r}' for i,s,r in db.execute('SELECT id,status,role FROM v20_users ORDER BY id LIMIT 50')) or 'Chưa có thành viên'); return
+            if cmd=='audit':
+                if role!='owner': return
+                await m.answer('\n'.join(f'{a} | {b} | {c} | {d}' for a,b,c,d in db.execute('SELECT at,actor,action,target FROM v20_audit ORDER BY rowid DESC LIMIT 30')) or 'Chưa có nhật ký'); return
+            if cmd=='setrole':
+                parts=arg.split()
+                if len(parts)!=2 or not parts[0].isdigit() or len(parts[0])>18: await m.answer('/setrole ID admin|manager|user'); return
+                ok=access.change(uid,int(parts[0]),parts[1]); await m.answer('Đã cập nhật' if ok else 'Không có quyền hoặc người dùng chưa được duyệt'); return
+            if not arg.lstrip('-').isdigit() or len(arg)>19: await m.answer('/'+cmd+' ID'); return
+            target=int(arg)
+            if abs(target)>=2**63: return
+            if cmd in ('approvegroup','revokegroup'):
+                ok=access.group_change(uid,target,cmd=='approvegroup')
+            elif cmd in ('publish','unpublish'):
+                if role!='owner': return
+                if cmd=='publish':
+                    row=db.execute('SELECT id,summary,category FROM intel WHERE id=?',(target,)).fetchone()
+                    if not row: await m.answer('Không tìm thấy tin'); return
+                    # Explicit owner review and authorization required; no raw material or links.
+                    if row[2] not in {'TUT','TRICK','TOOL','UPDATE'} or re.search(r'https?://|www\.|```|@\w+',row[1],re.I): await m.answer('Tin có nội dung không phù hợp để công bố.'); return
+                    db.execute('INSERT OR REPLACE INTO v20_public VALUES(?,?,?)',row)
+                else: db.execute('DELETE FROM v20_public WHERE id=?',(target,))
+                access.audit(uid,cmd,target); ok=True
+            else:
+                ok=access.change(uid,target,cmd)
+                if ok:
+                    try: await bot.send_message(target,'Trạng thái tài khoản: '+access.status(target))
+                    except Exception: pass
+            await m.answer('Đã cập nhật' if ok else 'Không có quyền hoặc yêu cầu không hợp lệ'); return
+        if group and not access.group_ok(m.chat.id):
+            await m.answer('Nhóm chưa được duyệt. Quản trị viên nhóm gửi /grouprequest.'); return
+        if not role:
+            if private and access.request(uid):
+                with contextlib.suppress(Exception): await bot.send_message(owner,f'Yêu cầu thành viên {uid}\n/approve {uid} | /reject {uid}')
+            await m.answer('Trạng thái: '+access.status(uid)+'. Yêu cầu sử dụng qua chat riêng với bot; cần quản trị duyệt.'); return
+        if cmd in ('start','menu','help','request'):
+            extra = '\nQuản lý: /admin /pending /users /approve /reject /approvegroup /revokegroup' if private and role in ('admin','manager') else ''
+            if private and role=='admin': extra += ' /ban /unban'
+            await m.answer(public_menu()+extra); return
+        if cmd=='profile': await m.answer(f'ID: {uid}\nVai trò: {role}'); return
+        if cmd=='version': await m.answer('Astrix V20.1 Cloud Multi-User'); return
+        if cmd in ('save','unsave'):
+            if not private: await m.answer('Dùng chat riêng để lưu tin.'); return
+            if not arg.isdigit() or len(arg)>18: await m.answer('/'+cmd+' ID'); return
+            ident=int(arg)
+            if cmd=='save':
+                if not db.execute('SELECT 1 FROM v20_public WHERE id=?',(ident,)).fetchone(): await m.answer('Tin không có trong thư viện công khai'); return
+                db.execute('INSERT OR IGNORE INTO v20_saved VALUES(?,?)',(uid,ident))
+            else: db.execute('DELETE FROM v20_saved WHERE uid=? AND item=?',(uid,ident))
+            db.commit(); await m.answer('Đã cập nhật'); return
+        if cmd=='saved' and not private: await m.answer('Xem tin đã lưu trong chat riêng.'); return
+        if cmd=='saved': rows=db.execute('SELECT p.id,p.category,p.summary FROM v20_public p JOIN v20_saved s ON p.id=s.item WHERE s.uid=? ORDER BY p.id DESC LIMIT 8',(uid,)).fetchall()
+        elif cmd=='search':
+            if not arg or len(arg)>100: await m.answer('/search từ khóa (tối đa 100 ký tự)'); return
+            rows=db.execute('SELECT id,category,summary FROM v20_public WHERE instr(lower(summary),lower(?))>0 ORDER BY id DESC LIMIT 8',(arg,)).fetchall()
+        elif cmd=='latest': rows=db.execute('SELECT id,category,summary FROM v20_public ORDER BY id DESC LIMIT 8').fetchall()
+        else: return
+        await m.answer('\n\n'.join(f'#{i} [{c}] {s}' for i,c,s in rows) or 'Chưa có tin được phép công bố.')
+
     @dp.message(Command('blockword','unblockword','blocklist','quiet','reporthour','diagnose'))
     async def v5_command(m: Message):
         if m.from_user.id != owner or m.chat.type != 'private': return
@@ -417,7 +523,7 @@ async def main():
         return text, InlineKeyboardMarkup(inline_keyboard=([buttons] if buttons else [])+[[InlineKeyboardButton(text='🏠 Menu',callback_data='home')]])
     def dashboard():
         total = db.execute('SELECT count(*) FROM intel').fetchone()[0]
-        return f"ASTRIX INTEL V19 | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
+        return f"ASTRIX INTEL V20.1 | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
     def view(key, arg=''):
         if key == 'help': return '\n'.join('/'+k+' — '+v for k,v in commands.items())+'\nVí dụ: /save 12 | /category UPDATE | /search Python'
         if key == 'health': return f"Thời gian chạy: {int(time.monotonic()-started)} giây\nHàng đợi: {queue.qsize()}\nTin nhận: {counters['received']}\nKhớp từ khóa: {counters['matched']}\nLỗi AI: {counters['errors']}\nTin mới lưu: {counters['saved']}\nGemini đã cấu hình: {'Có' if ai else 'Không'}"
@@ -488,7 +594,7 @@ async def main():
         save_config()
         await refresh()
         await m.answer(f'Đã lưu. Nhóm hoạt động: {len(allowed)}')
-    commands.update({'web':'Dashboard tren may tinh','catscore':'Diem loc theo danh muc','find':'Tim kiem co phan trang','retention':'So ban sao luu giu lai'})
+    commands.update({'web':'Thong bao web da tat','catscore':'Diem loc theo danh muc','find':'Tim kiem co phan trang','retention':'So ban sao luu giu lai'})
     def search_page(term, offset):
         rows = db.execute('SELECT id,category,score,summary FROM intel WHERE instr(lower(summary),lower(?))>0 ORDER BY id DESC LIMIT 6 OFFSET ?', (term,offset)).fetchall()
         return '\n\n'.join(f'#{i} | {labels.get(c,c)} | {sc}/100\n{t}' for i,c,sc,t in rows[:5]) or 'Không có kết quả', len(rows)>5
@@ -498,7 +604,7 @@ async def main():
         if not m.from_user or m.from_user.id != owner or m.chat.type != 'private': return
         cmd,_,arg=m.text.partition(' '); cmd=cmd[1:].split('@')[0]; arg=arg.strip()
         if cmd=='web':
-            await m.answer(f'Dashboard: {WEB_URL}' if web_server else 'Dashboard chưa chạy'); return
+            await m.answer('Quản trị web đã tắt. Dùng /admin hoặc /menu.'); return
         if cmd=='find':
             if not arg or len(arg)>200: await m.answer('Dùng /find Python'); return
             searches.clear(); token=secrets.token_hex(5); searches[token]=arg
@@ -568,7 +674,7 @@ async def main():
     commands['managewords'] = 'Quản lý từ khóa bằng nút bấm'
     def version_info():
         import sys
-        return f"Astrix V19 | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
+        return f"Astrix V20.1 | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
     def word_page(offset=0):
         words = cfg['keywords']
         offset = max(0, min(offset, max(0, (len(words)-1)//8*8)))
@@ -750,86 +856,37 @@ async def main():
             except Exception:
                 log.warning('Resource monitor failed')
 
-    csrf = secrets.token_urlsafe(32)
     def find_markup(token,offset,more):
         buttons=[]
         if offset: buttons.append(InlineKeyboardButton(text='◀ Trước',callback_data=f'find:{token}:{max(0,offset-5)}'))
         if more: buttons.append(InlineKeyboardButton(text='Sau ▶',callback_data=f'find:{token}:{offset+5}'))
         return InlineKeyboardMarkup(inline_keyboard=([buttons] if buttons else [])+[[InlineKeyboardButton(text='Menu',callback_data='home')]])
     async def web_handler(reader, writer):
+        # No web administration or private data is exposed.
         try:
-            raw=await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'),5)
-            method,target,_=raw.split(b'\r\n',1)[0].decode('ascii').split(' ')
-            if method == 'GET' and target == '/healthz':
-                status = b'200 OK' if client.is_connected() else b'503 Service Unavailable'
-                writer.write(b'HTTP/1.1 '+status+b'\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'); await writer.drain(); return
-            password=os.getenv('ASTRIX_WEB_PASSWORD','')
-            expected='Basic '+base64.b64encode(('astrix:'+password).encode()).decode()
-            headers={line.split(b':',1)[0].lower():line.split(b':',1)[1].strip() for line in raw.split(b'\r\n')[1:] if b':' in line}
-            if not password or not secrets.compare_digest(headers.get(b'authorization',b''),expected.encode()):
-                writer.write(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="Astrix"\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); await writer.drain(); return
-            url=urlsplit(target)
-            if method == 'POST' and url.path in {'/settings','/words'}:
-                length = int(headers.get(b'content-length', b'0'))
-                if not 0 < length <= 4096: raise ValueError('length')
-                form = parse_qs((await asyncio.wait_for(reader.readexactly(length), 5)).decode('utf-8'))
-                if not secrets.compare_digest(form.get('csrf',[''])[0], csrf): raise ValueError('csrf')
-                if url.path == '/words':
-                    word=form.get('word',[''])[0].strip()
-                    field=form.get('field',[''])[0]
-                    op=form.get('op',[''])[0]
-                    if field not in {'keywords','blocked_words'} or op not in {'add','remove'} or not 1<=len(word)<=100: raise ValueError('word')
-                    if op=='remove': cfg[field]=[w for w in cfg[field] if w.casefold()!=word.casefold()]
-                    elif not any(w.casefold()==word.casefold() for w in cfg[field]): cfg[field].append(word)
-                else:
-                    score = int(form.get('score',['-1'])[0]); quota = int(form.get('quota',['0'])[0])
-                    if not 0 <= score <= 100 or not 1 <= quota <= 10000: raise ValueError('range')
-                    cfg.update(min_score=score, daily_limit=quota, notifications=form.get('alerts')==['1'])
-                save_config()
-                writer.write(b'HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); await writer.drain(); return
-            if method!='GET' or url.path!='/':
-                writer.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); await writer.drain(); return
-            esc=html.escape
-            stats=db.execute("SELECT date(created),count(*) FROM intel WHERE created>=datetime('now','-7 days') GROUP BY date(created) ORDER BY 1").fetchall()
-            maximum=max([n for _,n in stats]+[1])
-            bars=''.join(f'<p>{esc(d)} <span class="bar" style="width:{n/maximum*65:.1f}%"></span> {n}</p>' for d,n in stats)
-            cats=''.join(f'<p>{esc(labels.get(c,c))}: {n}</p>' for c,n in db.execute('SELECT category,count(*) FROM intel GROUP BY category'))
-            page='<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Astrix V19</title><style>body{background:#101827;color:#e2e8f0;font:16px system-ui;max-width:950px;margin:40px auto;padding:16px}section{background:#1e293b;padding:24px;border-radius:16px;margin:16px 0}h1,h2{color:#7dd3fc}.bar{display:inline-block;background:#38bdf8;height:14px;border-radius:5px}pre{white-space:pre-wrap}a{color:#7dd3fc}</style><h1>ASTRIX V19</h1><p>Dashboard · Quản trị · <a href="/">Làm mới</a></p><section><h2>Hệ thống</h2><pre>'+esc(system_status())+'</pre></section><section><h2>7 ngày gần đây (UTC)</h2>'+(bars or 'Chưa có dữ liệu')+'</section><section><h2>Danh mục</h2>'+(cats or 'Chưa có dữ liệu')+'</section></html>'
-            hourly = db.execute("SELECT strftime('%H',created),count(*) FROM intel WHERE created >= datetime('now','-1 day') GROUP BY 1 ORDER BY 1").fetchall()
-            hour_html = ''.join(f'<p>{esc(h)}:00 UTC — {n}</p>' for h,n in hourly) or 'Chưa có dữ liệu'
-            form = f'<section><h2>Cài đặt</h2><form method="post" action="/settings"><input type="hidden" name="csrf" value="{csrf}"><p>Điểm tối thiểu <input type="number" name="score" min="0" max="100" value="{int(cfg["min_score"])}" required></p><p>Hạn mức ngày <input type="number" name="quota" min="1" max="10000" value="{int(cfg["daily_limit"])}" required></p><label><input type="checkbox" name="alerts" value="1" {"checked" if cfg["notifications"] else ""}> Thông báo</label><p><button>Lưu cấu hình</button></p></form></section>'
-            page = page.replace('</html>', form + '<section><h2>Hoạt động 24 giờ</h2>'+hour_html+'</section></html>')
-            word_html = '<section><h2>Quản lý từ khóa</h2>'
-            for field,label in [('keywords','Từ khóa'),('blocked_words','Loại trừ')]:
-                word_html += '<h3>'+label+'</h3><p>'+esc(', '.join(cfg[field]))+'</p>'
-                word_html += f'<form method="post" action="/words"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="field" value="{field}"><input name="word" maxlength="100" required><button name="op" value="add">Thêm</button><button name="op" value="remove">Xóa</button></form>'
-            page=page.replace('</html>',word_html+'</section></html>')
-            page=page.replace('</html>', '<section><h2>R&amp;D</h2><pre>'+esc(rd_stats())+'</pre></section></html>')
-            page=page.replace('</html>', '<section><h2>V19</h2><p>Thông báo chờ: '+str(outbox_count())+'</p><details><summary>Chi tiết theo giờ (UTC)</summary>'+hour_html+'</details></section></html>')
-            page=page.replace('</style>', '@media(prefers-color-scheme:light){body{background:#f1f5f9;color:#172033}section{background:white}h1,h2,a{color:#075985}} input,button{font:inherit;max-width:100%} </style>')
-            page=page.replace('</html>', '<section><h2>Thống kê file</h2><pre>'+esc(file_stats())+'</pre></section></html>')
-            chart = '<section><h2>Biểu đồ 24 giờ (UTC)</h2><p>Chọn từng giờ để xem số liệu.</p>'
-            values = dict(hourly)
-            for hour in range(24):
-                key = f'{hour:02d}'
-                n = values.get(key, 0)
-                chart += f'<details><summary>{key}:00 <meter min="0" max="{max([1]+list(values.values()))}" value="{n}"></meter> {n}</summary><p>Số bản tóm tắt đã duyệt: {n}</p></details>'
-            page = page.replace('</html>', chart + '</section></html>')
-            body=page.encode('utf-8')
-            writer.write(f'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len(body)}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src \'none\'; style-src \'unsafe-inline\'; frame-ancestors \'none\'; form-action \'self\'\r\nConnection: close\r\n\r\n'.encode()+body); await writer.drain()
-        except asyncio.CancelledError: raise
-        except Exception as exc: log.warning('Dashboard request failed: %s', type(exc).__name__)
+            raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+            method, target, _ = raw.split(b'\r\n',1)[0].decode('ascii').split(' ')
+            if method in ('GET','HEAD') and target == '/healthz':
+                status = b'200 OK' if client.is_connected() and polling is not None and not polling.done() else b'503 Service Unavailable'
+            else:
+                status = b'404 Not Found'
+            writer.write(b'HTTP/1.1 '+status+b'\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n')
+            await writer.drain()
+        except (ValueError, UnicodeError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+            pass
         finally:
             writer.close()
-            try: await writer.wait_closed()
-            except Exception: pass
+            with contextlib.suppress(OSError): await writer.wait_closed()
     web_server=None
+    polling=None
     @dp.callback_query()
     async def callback(q: CallbackQuery):
         if q.from_user.id != owner or not q.message or q.message.chat.type != 'private':
             await q.answer('Không có quyền'); return
         await q.answer()
         key = q.data
+        if key == 'admincenter':
+            await q.message.answer(admin_text('owner')); return
         if key == 'system':
             await q.message.edit_text(system_status(), reply_markup=menu()); return
         if key.startswith('gm:') and key[3:].isdecimal() and len(key)<12:
@@ -862,7 +919,7 @@ async def main():
             text,more=search_page(searches[token],int(offset))
             await q.message.edit_text(text,reply_markup=find_markup(token,int(offset),more)); return
         if key=='web':
-            await q.message.edit_text(f'Dashboard: {WEB_URL}' if web_server else 'Dashboard chưa chạy',reply_markup=menu()); return
+            await q.message.edit_text('Quản trị web đã tắt. Dùng /admin hoặc /menu.',reply_markup=menu()); return
         if key in {'diagnose','quiet','blocklist'}:
             if key=='quiet':
                 cfg['quiet_hours']=not cfg['quiet_hours']; save_config()
@@ -919,7 +976,7 @@ async def main():
             if key in {'alerts','ai'}:
                 field = 'notifications' if key=='alerts' else 'ai_enabled'
                 cfg[field] = not cfg[field]; save_config()
-            text = f"AI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Thông báo: {'Bật' if cfg['notifications'] else 'Tắt'} | Điểm tối thiểu: {cfg['min_score']}\n/keyword từ khóa\n/search từ khóa\nTắt AI = tạm dừng phân loại"
+            text = f"AI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Thông báo: {'Bật' if cfg['notifications'] else 'Tắt'} | Điểm tối thiểu: {cfg['min_score']}\n/score 70 — Điểm tối thiểu\n/quota 200 — Hạn mức\n/keyword từ khóa\n/delkeyword từ khóa\n/blockword từ khóa\n/unblockword từ khóa\nTắt AI = tạm dừng phân loại"
         await send_pages(q.message,text)
         await q.message.answer("Menu điều khiển",reply_markup=menu())
     task = None
@@ -933,8 +990,10 @@ async def main():
         else:
             await client.start()
         await refresh()
+        commands.update({'admin':'Trung tam quan tri', 'groupusers':'Nhom su dung bot', 'userstats':'Thong ke quyen', 'pending':'Yeu cau cho duyet','users':'Danh sach thanh vien','approve':'Duyet thanh vien','reject':'Tu choi thanh vien','ban':'Khoa thanh vien','unban':'Cho phep xin duyet lai','setrole':'Phan quyen thanh vien','approvegroup':'Duyet nhom su dung','revokegroup':'Thu hoi quyen nhom','publish':'Cong bo tin da kiem tra','unpublish':'Go tin cong bo','audit':'Nhat ky phan quyen','license':'Quyen su dung'})
         await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in commands.items()],scope=BotCommandScopeChat(chat_id=owner))
-        if CLOUD or (cfg['web_dashboard'] and os.getenv('ASTRIX_WEB_PASSWORD')):
+        await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in {"start":"Dang ky su dung", "menu":"Menu", "latest":"Tin da duyet", "search":"Tim kiem", "saved":"Tin da luu", "profile":"Tai khoan", "grouprequest":"Yeu cau duyet nhom", "license":"Quyen su dung"}.items()])
+        if CLOUD:
             web_server=await asyncio.start_server(web_handler, '0.0.0.0' if CLOUD else '127.0.0.1', int(os.getenv('PORT','8765')), limit=8192)
         task = asyncio.create_task(worker())
         upkeep = asyncio.create_task(maintenance())

@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
-set "REPO=https://github.com/mhugivvvv/astrix-intel-bot.git"
+set "REPO=https://github.com/luuhainam-hht/astrix-intel-bot.git"
 title Astrix - GitHub Deploy
 where git >nul 2>&1 || goto fail
 if not exist main.py goto fail
@@ -19,7 +19,7 @@ for /f "delims=" %%G in ('git symbolic-ref --short HEAD') do set "BRANCH=%%G"
 if not "%BRANCH%"=="main" goto fail
 rem Stage only known project source files, never runtime data.
 git add -- main.py .gitignore || goto fail
-for %%F in (requirements.txt render.yaml config.example.json session_setup.py .env.example README.md deploy.bat recovery_v19.py) do if exist "%%F" git add -- "%%F" || goto fail
+for %%F in (requirements.txt render.yaml config.example.json session_setup.py .env.example README.md deploy.bat recovery_v19.py access_v20.py) do if exist "%%F" git add -- "%%F" || goto fail
 rem Refuse unexpected staged paths, including previously staged secrets.
 for /f "delims=" %%F in ('git diff --cached --name-only') do call :check "%%F" || goto fail
  git diff --cached --quiet
@@ -35,7 +35,7 @@ echo GitHub push successful. Check Render Events for deployment status.
 pause
 exit /b 0
 :check
-for %%A in (main.py .gitignore requirements.txt render.yaml config.example.json session_setup.py .env.example README.md deploy.bat recovery_v19.py) do if "%~1"=="%%A" exit /b 0
+for %%A in (main.py .gitignore requirements.txt render.yaml config.example.json session_setup.py .env.example README.md deploy.bat recovery_v19.py access_v20.py) do if "%~1"=="%%A" exit /b 0
 echo Unexpected staged file: %~1
 exit /b 1
 :fail
