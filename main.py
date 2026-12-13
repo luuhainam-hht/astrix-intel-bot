@@ -1,4 +1,5 @@
 import asyncio
+from menu_stable import TITLE, owner_rows, page_rows, PAGES
 import contextlib
 import time
 from logging.handlers import RotatingFileHandler
@@ -217,11 +218,7 @@ async def main():
         allowed.clear()
         allowed.update(new)
     def menu():
-        rows = [[('🔥 Tin mới','latest'),('📊 Thống kê','stats')],[('📡 Nhóm theo dõi','groups'),('📋 Danh sách nhóm','listgroups')],[('➕ Thêm nhóm hàng loạt','addall'),('🗑 Xóa nhóm hàng loạt','clearall')],[('🔑 Từ khóa','keywords'),('⚙ Cài đặt','settings')],[('🔔 Thông báo','alerts'),('🤖 AI','ai')],[('⭐ Tin đã lưu','saved'),('📚 Danh mục','categories')],[('🖥 Hệ thống','health'),('❓ Trợ giúp','help')],[('📅 Báo cáo','report'),('💾 Sao lưu','backup')],[('🧪 Kiểm tra Gemini','testai'),('📤 Xuất CSV','export')],[('📈 Hạn mức','quota'),('🔄 Báo cáo tự động','daily')],[('🔎 Chẩn đoán','diagnose'),('🌙 Giờ yên lặng','quiet')],[('🚫 Từ khóa loại trừ','blocklist'),('Quản trị thành viên','admincenter')]]
-        rows += [[("Báo cáo tuần", "week"), ("Báo cáo tháng", "month")], [("Hồ sơ bộ lọc", "profiles")]]
-        rows += [[("Kiểm tra database", "integrity"), ("Phiên bản", "version")], [("Quản lý từ khóa", "kw:0"), ("Về trang chính", "home")]]
-        rows += [[("Quản lý nhóm", "gm:0"), ("Tình trạng máy", "system")]]
-        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=k) for t,k in row] for row in rows])
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=k) for t,k in row] for row in owner_rows()])
     async def send_pages(message, text):
         for i in range(0, len(text), 3500):
             await message.answer(text[i:i+3500])
@@ -396,7 +393,7 @@ async def main():
         if m.chat.type!='private' or m.sender_chat or m.from_user.id!=owner: return
         cmd,_,arg=(m.text or '').partition(' '); cmd=cmd.split('@')[0].lstrip('/'); args=arg.split()
         if cmd=='fulladmin':
-            await m.answer('ASTRIX | QUẢN TRỊ TỔNG HỢP',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Thành viên',callback_data='full:members'),InlineKeyboardButton(text='Lịch quét',callback_data='full:scan')],[InlineKeyboardButton(text='Lưu trữ',callback_data='full:storage'),InlineKeyboardButton(text='Quyền',callback_data='full:rights')],[InlineKeyboardButton(text='Bản quyền',callback_data='full:license'),InlineKeyboardButton(text='Hệ thống',callback_data='full:system')]])); return
+            await m.answer(dashboard(),reply_markup=menu()); return
         if cmd=='cmdcaps':
             if len(args)!=1 or not args[0].isdigit() or len(args[0])>18: await m.answer('/cmdcaps ID'); return
             await m.answer('Lệnh bị hạn chế: '+(', '.join(restrictions.denied(int(args[0]))) or 'Không có')+'\nCác lệnh hỗ trợ: '+', '.join(sorted(DELEGATED))); return
@@ -633,9 +630,9 @@ async def main():
     admin_commands = {'pending','approve','reject','ban','unban','setrole','approvegroup','revokegroup','users','publish','unpublish','audit','admin','groupusers','userstats'}
     # Only owner-reviewed, authorized summaries are visible to other users.
     def public_menu():
-        return 'ASTRIX STABLE FULL | Kiến thức được duyệt\n/latest - Tin mới\n/search từ khóa\n/save ID | /saved | /unsave ID\n/profile | /license | /version'
+        return TITLE+' | Kiến thức được duyệt\n/latest - Tin mới\n/search từ khóa\n/save ID | /saved | /unsave ID\n/profile | /license | /version'
     def admin_text(role):
-        text = 'TRUNG TÂM QUẢN TRỊ TELEGRAM\n/pending — Chờ duyệt\n/users — Thành viên\n/groupusers — Nhóm sử dụng\n/userstats — Thống kê quyền\n/approve ID | /reject ID\n/approvegroup ID | /revokegroup ID'
+        text = TITLE+'\nTRUNG TÂM QUẢN TRỊ TELEGRAM\n/pending — Chờ duyệt\n/users — Thành viên\n/groupusers — Nhóm sử dụng\n/userstats — Thống kê quyền\n/approve ID | /reject ID\n/approvegroup ID | /revokegroup ID'
         text += '\n/enterprise — Quản trị | /admin60'
         if role=='owner': text += '\n/fulladmin — Menu tổng hợp | /backupcloud confirm | /cmdcaps ID'
         text += '\n/keywords | /keyword | /delkeyword | /keywordcatalog\n/sharedstats | /rdlabels | /rdlabel\n/scanstatus | /scanhour HH:MM | /scanhistory\n/scanmenu | /scantimes | /filterquality | /grantdays | /myexpiry'
@@ -672,7 +669,7 @@ async def main():
         if cmd in admin_commands:
             if not private or role not in ('owner','admin','manager'): return
             if cmd=='admin':
-                await m.answer(admin_text(role)); return
+                await m.answer(admin_text(role), reply_markup=menu() if role=='owner' else None); return
             if cmd=='groupusers':
                 await m.answer('Nhóm sử dụng bot:\n'+('\n'.join(f'{i} | {st}' for i,st in db.execute('SELECT id,status FROM v20_groups ORDER BY id LIMIT 50')) or 'Chưa có nhóm')); return
             if cmd=='userstats':
@@ -722,7 +719,7 @@ async def main():
             if private and role=='admin': extra += ' /ban /unban'
             await m.answer(public_menu()+extra); return
         if cmd=='profile': await m.answer(f'ID: {uid}\nVai trò: {role}'); return
-        if cmd=='version': await m.answer('Astrix Stable Full Cloud Multi-User'); return
+        if cmd=='version': await m.answer(TITLE); return
         if cmd in ('save','unsave'):
             if not private: await m.answer('Dùng chat riêng để lưu tin.'); return
             if not arg.isdigit() or len(arg)>18: await m.answer('/'+cmd+' ID'); return
@@ -834,7 +831,7 @@ async def main():
         return text, InlineKeyboardMarkup(inline_keyboard=([buttons] if buttons else [])+[[InlineKeyboardButton(text='🏠 Menu',callback_data='home')]])
     def dashboard():
         total = db.execute('SELECT count(*) FROM intel').fetchone()[0]
-        return f"ASTRIX INTEL V50 | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
+        return f"{TITLE} | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
     def view(key, arg=''):
         if key == 'help': return '\n'.join('/'+k+' — '+v for k,v in commands.items())+'\nVí dụ: /save 12 | /category UPDATE | /search Python'
         if key == 'health': return f"Thời gian chạy: {int(time.monotonic()-started)} giây\nHàng đợi: {queue.qsize()}\nTin nhận: {counters['received']}\nKhớp từ khóa: {counters['matched']}\nLỗi AI: {counters['errors']}\nTin mới lưu: {counters['saved']}\nGemini đã cấu hình: {'Có' if ai else 'Không'}"
@@ -985,7 +982,7 @@ async def main():
     commands['managewords'] = 'Quản lý từ khóa bằng nút bấm'
     def version_info():
         import sys
-        return f"Astrix Stable Full | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
+        return f"{TITLE} | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
     def word_page(offset=0):
         words = cfg['keywords']
         offset = max(0, min(offset, max(0, (len(words)-1)//8*8)))
@@ -1196,6 +1193,11 @@ async def main():
             await q.answer('Không có quyền'); return
         await q.answer()
         key = q.data
+        if key.startswith('stable:'):
+            section=key.split(':',1)[1]
+            if section not in PAGES: return
+            text, rows=page_rows(section)
+            await q.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=k) for t,k in row] for row in rows])); return
         if key == 'admincenter':
             await q.message.answer(admin_text('owner')); return
         if key == 'system':
@@ -1309,7 +1311,9 @@ async def main():
         commands.update({'scanstatus':'Lich quet file 72 gio','scanhour':'Dat gio quet Viet Nam','scanon':'Bat quet metadata','scanoff':'Tat quet','scannow':'Quet metadata ngay','scanhistory':'Lich su quet','scanlast':'Bao cao quet gan nhat'})
         commands.update({'admin60':'Quan tri V60','myplan':'Goi thanh vien','mytickets':'Yeu cau cua toi','auditpage':'Nhat ky theo trang','storagecheck':'Kiem tra luu tru','cap':'Gioi han quyen','setplan':'Goi thanh vien'})
         commands.update({'enterprise':'Quan tri V60','licensecode':'Ma gia han','periodstats':'Bao cao 7 va 30 ngay','cloudcheck':'Kiem tra cloud','scanmenu':'Menu lich quet','scantimes':'Nhieu khung gio','filterquality':'Chi so bo loc','grantdays':'Thoi han thanh vien','myexpiry':'Han su dung'})
-        await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in list(commands.items())[:100]],scope=BotCommandScopeChat(chat_id=owner))
+        priority={'start':'Mở bot','menu':'Menu chính','version':'Phiên bản','fulladmin':'Quản trị tổng hợp','admin':'Quản trị thành viên','scanmenu':'Lịch kiểm kê','enterprise':'Bản quyền','backupcloud':'Sao lưu mã hóa','cmdcap':'Phân quyền lệnh','cloudcheck':'Kiểm tra Cloud'}
+        commands.update(priority)
+        await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in list((priority | commands).items())[:100]],scope=BotCommandScopeChat(chat_id=owner))
         await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in {"start":"Dang ky su dung", "menu":"Menu", "latest":"Tin da duyet", "search":"Tim kiem", "saved":"Tin da luu", "profile":"Tai khoan", "grouprequest":"Yeu cau duyet nhom", "license":"Quyen su dung"}.items()])
         if CLOUD:
             web_server=await asyncio.start_server(web_handler, '0.0.0.0' if CLOUD else '127.0.0.1', int(os.getenv('PORT','8765')), limit=8192)

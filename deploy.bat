@@ -47,8 +47,8 @@ if not errorlevel 1 goto push
 rem Refuse common sensitive paths even if already tracked.
 git diff --cached --quiet -- "*.session*" "*.db*" "*.sqlite*" ".env" ".env.*" ":(exclude).env.example" "*secret*" "*credential*" "*token*" "*private_key*" "config.json" "*/config.json"
 if errorlevel 1 (echo Sensitive-looking staged path detected. Review before committing. & goto fail)
-git diff --cached --stat || goto fail
-git diff --cached --name-status || goto fail
+git --no-pager diff --cached --stat || goto fail
+git --no-pager diff --cached --name-status || goto fail
 echo Review these files. Never commit tokens, passwords or session strings.
 choice /c YN /n /m "Commit and push these changes? [Y/N] "
 if errorlevel 2 goto cancel
