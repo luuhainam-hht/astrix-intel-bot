@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: astrix-intel
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /healthz
+    disk:
+      name: astrix-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: ASTRIX_DATA_DIR
+        value: /var/data
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: TG_STRING_SESSION
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ASTRIX_WEB_PASSWORD
+        sync: false

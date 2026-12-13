@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+data/
+*.session*
+*.db*
+*.sqlite*
+*.log*
+config.json
+.venv/
+__pycache__/
+recovered_*
+backup*/
