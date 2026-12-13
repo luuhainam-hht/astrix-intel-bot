@@ -24,7 +24,7 @@ class Shared:
     def record(self, uid, action, value):
         self.db.execute('INSERT INTO v23_config_audit(actor,action,value) VALUES(?,?,?)',(uid,action,value)); self.db.commit()
     def keyword(self, uid, word, remove=False):
-        if not self.permitted(uid): return False, 'Không có quyền.'
+        if not self.access.can(uid,"keywords"): return False, 'Không có quyền.'
         word=normalize(word)
         if word not in SAFE_WORDS: return False, 'Chỉ hỗ trợ từ khóa kỹ thuật an toàn trong /keywordcatalog. Nhãn R&D dùng /rdlabels.'
         old=list(self.cfg['keywords']); new=[w for w in old if normalize(w)!=word] if remove else list(dict.fromkeys(old+[word]))

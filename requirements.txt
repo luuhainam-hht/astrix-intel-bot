@@ -3,3 +3,4 @@ aiogram>=3.13,<4
 google-genai>=1.11,<2
 python-dotenv>=1.0,<2
 psutil>=5.9,<8
+cryptography>=43,<47

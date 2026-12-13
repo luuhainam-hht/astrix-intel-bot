@@ -92,6 +92,10 @@ def public_cve(cve):
 
 
 async def main():
+    from check_config import check
+    if CLOUD:
+        errors = check(ROOT)
+        if errors: raise RuntimeError('Configuration: ' + '; '.join(errors))
     owner = int(os.environ['OWNER_ID'])
     bot = Bot(os.environ['BOT_TOKEN'])
     dp = Dispatcher()
@@ -291,9 +295,11 @@ async def main():
             return
         try:
             counters['matched'] += 1
+            count_filter('v30_matched')
             queue.put_nowait(body)
         except asyncio.QueueFull:
             counters['dropped'] += 1
+            count_filter('v30_dropped')
             log.warning('Queue full; message skipped')
     async def worker():
         while True:
@@ -320,6 +326,7 @@ async def main():
                     db.execute('INSERT OR IGNORE INTO notification_outbox(intel_id) SELECT id FROM intel WHERE digest=?',(digest,))
                 db.commit()
                 counters['saved'] += 1
+                count_filter('v30_saved')
                 if cfg['rd_mode'] and category in ('BYPASS','RESEARCH','UPDATE'):
                     count_filter('defensive_'+category)
                 if cfg['notifications'] and not cfg['reliable_notifications'] and not (cfg['quiet_hours'] and (datetime.now().hour >= 23 or datetime.now().hour < 7)):
@@ -338,6 +345,273 @@ async def main():
     access = Access(db, owner)
     from shared_v23 import Shared, SAFE_WORDS
     shared = Shared(db, access, cfg, save_config)
+    from scan_v24 import census, VN
+    from upgrade_v30 import MultiSchedule, Membership
+    from telethon.tl.types import InputMessagesFilterDocument
+    scan_schedule = MultiSchedule(db)
+    membership = Membership(db, access)
+    from enterprise_v50 import Enterprise
+    enterprise = Enterprise(db, access, membership)
+    from admin_v60 import Admin60
+    admin60 = Admin60(db, access)
+    from full_admin import CommandRestrictions, DELEGATED
+    restrictions = CommandRestrictions(db, access)
+    from aiogram import BaseMiddleware
+    class RestrictDelegated(BaseMiddleware):
+        async def __call__(self, handler, event, data):
+            user = getattr(event, 'from_user', None)
+            if user and user.id != owner:
+                if isinstance(event, Message):
+                    text = event.text or ''
+                    cmd = text.split()[0].split('@')[0].lstrip('/').lower() if text.startswith('/') else ''
+                    permitted = restrictions.allows(user.id, cmd)
+                else:
+                    permitted = restrictions.callback_allowed(user.id, event.data or '')
+                if not permitted:
+                    if isinstance(event, CallbackQuery): await event.answer('Quyền này đã bị thu hồi.', show_alert=True)
+                    else: await event.answer('Quyền này đã bị thu hồi.')
+                    return
+            return await handler(event, data)
+    dp.message.outer_middleware(RestrictDelegated())
+    dp.callback_query.outer_middleware(RestrictDelegated())
+    backup_lock = asyncio.Lock()
+    async def send_encrypted_backup():
+        from aiogram.types import BufferedInputFile
+        from backup_v60 import snapshot
+        from encrypted_backup import encrypt_snapshot
+        key = os.getenv('ASTRIX_BACKUP_KEY')
+        if not key: return False
+        async with backup_lock:
+            save_config()
+            path = snapshot(ROOT)
+            try:
+                blob = await asyncio.to_thread(encrypt_snapshot, path, key)
+                await bot.send_document(owner, BufferedInputFile(blob, filename=path.name+'.fernet'), caption='Sao lưu mã hóa Astrix. Giữ khóa riêng, tải bản sao về nơi an toàn.')
+            finally:
+                from release_storage import prune_snapshots
+                prune_snapshots(ROOT, cfg['backup_keep'])
+        return True
+    @dp.message(Command('fulladmin','cmdcap','cmdcaps','backupcloud','backupauto'), F.from_user)
+    async def full_command(m: Message):
+        if m.chat.type!='private' or m.sender_chat or m.from_user.id!=owner: return
+        cmd,_,arg=(m.text or '').partition(' '); cmd=cmd.split('@')[0].lstrip('/'); args=arg.split()
+        if cmd=='fulladmin':
+            await m.answer('ASTRIX | QUẢN TRỊ TỔNG HỢP',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Thành viên',callback_data='full:members'),InlineKeyboardButton(text='Lịch quét',callback_data='full:scan')],[InlineKeyboardButton(text='Lưu trữ',callback_data='full:storage'),InlineKeyboardButton(text='Quyền',callback_data='full:rights')],[InlineKeyboardButton(text='Bản quyền',callback_data='full:license'),InlineKeyboardButton(text='Hệ thống',callback_data='full:system')]])); return
+        if cmd=='cmdcaps':
+            if len(args)!=1 or not args[0].isdigit() or len(args[0])>18: await m.answer('/cmdcaps ID'); return
+            await m.answer('Lệnh bị hạn chế: '+(', '.join(restrictions.denied(int(args[0]))) or 'Không có')+'\nCác lệnh hỗ trợ: '+', '.join(sorted(DELEGATED))); return
+        if cmd=='cmdcap':
+            ok=len(args)==3 and args[0].isdigit() and len(args[0])<=18 and args[2] in ('on','off') and restrictions.set(owner,int(args[0]),args[1],args[2]=='on')
+            await m.answer('Đã cập nhật' if ok else '/cmdcap ID LENH on|off (Admin/Manager)'); return
+        if cmd=='backupauto':
+            if arg not in ('on','off'): await m.answer('/backupauto on|off'); return
+            if arg=='on':
+                from cryptography.fernet import Fernet
+                try: Fernet(os.environ['ASTRIX_BACKUP_KEY'].encode())
+                except (KeyError,ValueError): await m.answer('Cần khóa ASTRIX_BACKUP_KEY hợp lệ trong môi trường Render.'); return
+            cfg['encrypted_backup_auto']=arg=='on'; save_config(); await m.answer('Đã lưu'); return
+        if cmd=='backupcloud':
+            if arg!='confirm': await m.answer('/backupcloud confirm — gửi bản sao mã hóa tới chat riêng Owner.'); return
+            try: ok=await send_encrypted_backup()
+            except Exception as exc: await m.answer('Sao lưu thất bại: '+type(exc).__name__); return
+            await m.answer('Đã gửi bản sao mã hóa.' if ok else 'Chưa cấu hình ASTRIX_BACKUP_KEY.')
+    @dp.callback_query(F.data.startswith('full:'))
+    async def full_button(q: CallbackQuery):
+        if q.from_user.id!=owner or not q.message or q.message.chat.type!='private': await q.answer('Không có quyền',show_alert=True); return
+        pages={'members':'/pending | /users | /approve ID | /reject ID | /groupusers | /setrole ID admin', 'scan':'/scanmenu | /scanstatus | /scanhistory | /scannow', 'storage':'/backup | /backupcloud confirm | /backupauto on|off | /storagecheck', 'rights':'/cap ID members|groups|keywords on|off | /cmdcaps ID | /cmdcap ID LENH on|off', 'license':'/enterprise | /licensecode 30 | /grantdays ID 30 | /setplan ID vip', 'system':'/cloudcheck | /diagnose | /configcheck | /filterquality | /version'}
+        await q.answer()
+        await q.message.answer(pages.get(q.data[5:],'/fulladmin'))
+    @dp.message(Command('admin60','cap','setplan','myplan','auditpage','mytickets','storagecheck'), F.from_user)
+    async def admin60_command(m: Message):
+        uid=m.from_user.id
+        if m.chat.type!='private' or m.sender_chat or m.from_user.is_bot or not access.role(uid) or not access.rate(uid): return
+        cmd,_,arg=(m.text or '').partition(' '); cmd=cmd.split('@')[0].lstrip('/'); args=arg.split()
+        role=access.role(uid)
+        if cmd=='myplan': await m.answer('Gói: '+admin60.plan(uid)); return
+        if cmd=='mytickets': await m.answer('Yêu cầu của bạn:\n'+('\n'.join(f'#{i}: '+('Đã đóng' if c else 'Đang mở') for i,t,c in admin60.own_tickets(uid)) or 'Chưa có')); return
+        if role not in ('owner','admin','manager'): return
+        if cmd=='admin60':
+            await m.answer('ASTRIX STABLE FULL | /admin /enterprise /scanmenu /filterquality /mytickets\n/admin60 | /auditpage 1 | /storagecheck\n/setplan ID basic|vip|premium (Owner/Admin)\n/cap ID members|groups|keywords on|off (Owner)'); return
+        if cmd=='storagecheck': await m.answer(admin60.storage(ROOT)); return
+        if cmd=='auditpage':
+            if len(args)!=1 or not args[0].isdigit() or len(args[0])>4: await m.answer('/auditpage 1'); return
+            rows=admin60.audit(uid,int(args[0])); await m.answer('\n'.join(f'{datetime.fromtimestamp(t,VN):%d/%m %H:%M} | {a} | {op} | {target}' for t,a,op,target in rows) or 'Không có dữ liệu hoặc không có quyền'); return
+        if len(args)<2 or not args[0].isdigit() or len(args[0])>19 or not 0<int(args[0])<2**63: await m.answer('ID không hợp lệ'); return
+        target=int(args[0])
+        if cmd=='cap':
+            ok=len(args)==3 and args[2] in ('on','off') and admin60.set_cap(uid,target,args[1],args[2]=='on')
+        elif cmd=='setplan':
+            ok=len(args)==2 and admin60.set_plan(uid,target,args[1])
+        else: return
+        await m.answer('Đã cập nhật' if ok else 'Không có quyền hoặc tham số không hợp lệ')
+    def approval_markup(uid):
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Duyệt',callback_data=f'v50approve:{uid}'),InlineKeyboardButton(text='Từ chối',callback_data=f'v50reject:{uid}')]])
+    @dp.callback_query(F.data.startswith('v50approve:') | F.data.startswith('v50reject:'))
+    async def approve_button(q: CallbackQuery):
+        if not q.message or q.message.chat.type!='private' or access.role(q.from_user.id) not in ('owner','admin','manager') or not access.rate(q.from_user.id):
+            await q.answer('Không có quyền',show_alert=True); return
+        try: action,target=q.data.split(':'); target=int(target)
+        except ValueError: return
+        if not 0<target<2**63: return
+        ok=access.change(q.from_user.id,target,action.removeprefix('v50'))
+        await q.answer('Đã cập nhật' if ok else 'Yêu cầu không còn hợp lệ',show_alert=True)
+        if ok:
+            with contextlib.suppress(Exception): await q.message.edit_reply_markup(reply_markup=None)
+            with contextlib.suppress(Exception): await bot.send_message(target,'Trạng thái tài khoản: '+access.status(target))
+    @dp.message(Command('enterprise','licensecode','redeem','revokecodes','reminders','support','tickets','closeticket','bulkdays','cloudcheck','periodstats'), F.from_user)
+    async def enterprise_command(m: Message):
+        uid=m.from_user.id
+        if m.chat.type!='private' or m.sender_chat or m.from_user.is_bot or not access.rate(uid): return
+        cmd,_,arg=(m.text or '').partition(' '); cmd=cmd.split('@')[0].lstrip('/'); arg=arg.strip()
+        role=access.role(uid)
+        if cmd=='redeem':
+            await m.answer('Đã gia hạn' if enterprise.redeem(uid,arg) else 'Mã không hợp lệ hoặc tài khoản không đủ điều kiện.'); return
+        if not role: return
+        if cmd=='enterprise':
+            text='ASTRIX STABLE FULL | /reminders on|off | /redeem MÃ | /support nội dung | /myexpiry'
+            if role in ('owner','admin','manager'): text+='\n/admin | /scanmenu | /periodstats | /cloudcheck'
+            if role in ('owner','admin'): text+='\n/tickets | /closeticket ID | /bulkdays NGÀY ID ID'
+            if role=='owner': text+='\n/licensecode NGÀY | /revokecodes confirm'
+            await m.answer(text); return
+        if cmd=='reminders':
+            if arg not in ('on','off'): await m.answer('/reminders on|off'); return
+            enterprise.preference(uid,arg=='on'); await m.answer('Đã lưu'); return
+        if cmd=='support':
+            ident=enterprise.ticket(uid,arg)
+            await m.answer(f'Đã tạo yêu cầu #{ident}' if ident else 'Tối đa 300 ký tự và 2 yêu cầu đang mở. Không gửi bí mật.'); return
+        if role not in ('owner','admin','manager'): return
+        if cmd=='periodstats':
+            await m.answer(rd_stats(7)+'\n\n'+rd_stats(30)); return
+        if cmd=='cloudcheck':
+            ok=db.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+            await m.answer(f'SQLite: {ok} | Telegram: {client.is_connected()} | Cloud: {CLOUD}\nDữ liệu chỉ bền vững nếu thư mục lưu trữ được gắn ổ đĩa bền vững.'); return
+        if role not in ('owner','admin'): return
+        if cmd=='tickets':
+            rows=db.execute('SELECT id,uid,body FROM v50_tickets WHERE closed=0 ORDER BY id LIMIT 8').fetchall()
+            await m.answer('\n'.join(f'#{i} | {u}: {b}' for i,u,b in rows) or 'Không có yêu cầu'); return
+        if cmd=='closeticket':
+            if arg.isdigit() and len(arg)<19: await m.answer('Đã đóng' if enterprise.close_ticket(uid,int(arg)) else 'Không hợp lệ')
+            return
+        if cmd=='bulkdays':
+            try: days,*targets=map(int,arg.split())
+            except ValueError: return
+            if not 0<=days<=365 or not 1<=len(targets)<=20 or any(not 0<t<2**63 for t in targets): return
+            n=sum(membership.set_days(uid,t,days) for t in set(targets)); await m.answer(f'Đã cập nhật {n}/{len(set(targets))}'); return
+        if role!='owner': return
+        if cmd=='licensecode':
+            if not arg.isdigit() or len(arg)>3: return
+            token=enterprise.issue(uid,int(arg)); await m.answer('Mã dùng một lần, hết hạn sau 24 giờ; chỉ gia hạn thành viên đã duyệt có hạn: '+token if token else 'Ngày không hợp lệ'); return
+        if cmd=='revokecodes' and arg=='confirm': await m.answer(f'Đã thu hồi {enterprise.revoke_unused(uid)} mã chưa dùng')
+    async def enterprise_worker():
+        last_cleanup=0
+        while True:
+            try:
+                if time.monotonic()-last_cleanup>=3600 or not last_cleanup:
+                    admin60.cleanup(); last_cleanup=time.monotonic()
+                for uid,expiry in enterprise.reminders():
+                    try:
+                        await bot.send_message(uid,'Quyền sử dụng Astrix sắp hết hạn trong vòng 3 ngày. Liên hệ quản trị để gia hạn. /reminders off')
+                    except Exception:
+                        # Avoid repeated unsolicited sends to blocked chats.
+                        log.warning('Membership reminder delivery failed')
+                    enterprise.mark_reminder(uid,expiry)
+                if scan_schedule.state()[0]:
+                    for ident,text in enterprise.retry_candidates():
+                        enterprise.claim_retry(ident)
+                        try: await bot.send_message(owner,text)
+                        except Exception: log.warning('Scan report retry failed')
+                        else: scan_schedule.delivery(ident,'sent')
+            except Exception: log.warning('Enterprise maintenance failed')
+            await asyncio.sleep(300)
+    scan_lock = asyncio.Lock()
+    async def scan_report():
+        async with scan_lock:
+            return await census(client, list(allowed), InputMessagesFilterDocument())
+    def schedule_menu():
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='08:00',callback_data='v30slot:08:00'),InlineKeyboardButton(text='20:00',callback_data='v30slot:20:00')],[InlineKeyboardButton(text='08:00 + 20:00',callback_data='v30slot:08:00 20:00')]])
+    @dp.callback_query(F.data.startswith('v30slot:'))
+    async def slot_button(q: CallbackQuery):
+        uid=q.from_user.id
+        if not q.message or q.message.chat.type!='private' or access.role(uid) not in ('owner','admin','manager') or not access.rate(uid):
+            await q.answer('Không có quyền',show_alert=True); return
+        if scan_schedule.set_slots(q.data.split(':',1)[1]):
+            access.audit(uid,'scan_slots',0)
+            await q.answer('Đã lưu'); await q.message.answer('Lịch chung (UTC+7): '+scan_schedule.text())
+        else: await q.answer('Lịch không hợp lệ')
+    @dp.message(Command('scanmenu','scantimes','filterquality','grantdays','myexpiry'), F.from_user)
+    async def v30_command(m: Message):
+        uid=m.from_user.id
+        if m.chat.type!='private' or m.sender_chat or m.from_user.is_bot or not access.rate(uid): return
+        cmd,_,arg=(m.text or '').partition(' '); cmd=cmd.split('@')[0].lstrip('/'); arg=arg.strip()
+        role=access.role(uid)
+        if cmd=='myexpiry':
+            expiry=membership.expiry(uid)
+            await m.answer('Quyền: '+str(role or 'Không hoạt động')+' | '+(datetime.fromtimestamp(expiry,VN).strftime('%d/%m/%Y %H:%M UTC+7') if expiry else 'Không có hạn được đặt')); return
+        if role not in ('owner','admin','manager'): return
+        if cmd=='scanmenu': await m.answer('Lịch chung: '+scan_schedule.text()+' (UTC+7). /scantimes HH:MM HH:MM (tối đa 3)',reply_markup=schedule_menu()); return
+        if cmd=='scantimes':
+            if not scan_schedule.set_slots(arg): await m.answer('Dùng /scantimes 08:00 20:00 (1–3 giờ)'); return
+            access.audit(uid,'scan_slots',0); await m.answer('Đã lưu: '+scan_schedule.text()); return
+        if cmd=='grantdays':
+            try: target,days=map(int,arg.split())
+            except ValueError: await m.answer('Dùng /grantdays ID 30 (0 = bỏ hạn)'); return
+            if target<=0 or target>2**63-1: return
+            await m.answer('Đã cập nhật' if membership.set_days(uid,target,days) else 'Không có quyền hoặc giá trị không hợp lệ'); return
+        if cmd=='filterquality':
+            rows=dict(db.execute("SELECT kind,sum(n) FROM filter_daily WHERE day>=date('now','-6 days') GROUP BY kind"))
+            await m.answer('Chỉ số vận hành 7 ngày UTC (không phải độ chính xác):\n'+'\n'.join(f'{k}: {rows.get(k,0)}' for k in ('commercial','spam','unclassified','v30_matched','v30_saved','v30_dropped'))+'\nChỉ số v30 bắt đầu từ lúc nâng cấp.')
+    @dp.message(Command('scanstatus','scanhour','scanon','scanoff','scannow','scanhistory','scanlast'), F.from_user)
+    async def scan_command(m: Message):
+        uid=m.from_user.id
+        if m.chat.type!='private' or m.sender_chat or m.from_user.is_bot or access.role(uid) not in ('owner','admin','manager'): return
+        if not access.rate(uid): return
+        cmd,_,arg=(m.text or '').partition(' ')
+        cmd=cmd.split('@')[0].lstrip('/'); arg=arg.strip()
+        if cmd in ('scanhistory','scanlast'):
+            rows=scan_schedule.history()
+            if not rows: await m.answer('Chưa có lịch sử quét.'); return
+            if cmd=='scanhistory':
+                await m.answer('Lịch sử 10 lượt gần nhất (UTC+7):\n'+'\n'.join(f'#{i} | {t} | {mode} | {status}' for i,t,mode,status in rows)); return
+            if uid!=owner: await m.answer('Chỉ Owner được xem báo cáo kiểm kê chi tiết.'); return
+            row=scan_schedule.report(rows[0][0])
+            await m.answer(row[0]); return
+        if cmd in ('scanon','scanoff'):
+            if uid!=owner: await m.answer('Chỉ Owner được bật/tắt phạm vi quét.'); return
+            if cmd=='scanon' and arg!='confirm': await m.answer('Chỉ bật nếu được phép kiểm kê metadata của tất cả nhóm nguồn đang theo dõi. /scanon confirm'); return
+            scan_schedule.enable(cmd=='scanon'); access.audit(uid,cmd,0)
+        elif cmd=='scanhour':
+            if not scan_schedule.set_time(arg): await m.answer('Dùng /scanhour 20:00 (giờ Việt Nam).'); return
+            access.audit(uid,'scanhour',0)
+        elif cmd=='scannow':
+            if uid!=owner: await m.answer('Chỉ Owner được chạy quét thủ công.'); return
+            if not scan_schedule.state()[0]: await m.answer('Chưa bật quét. /scanon confirm'); return
+            if scan_lock.locked(): await m.answer('Đang quét, không chạy trùng.'); return
+            await m.answer('Bắt đầu kiểm kê tài liệu 72 giờ gần nhất.')
+            text=await scan_report()
+            ident=scan_schedule.record('manual',text)
+            try:
+                await m.answer(text)
+            except Exception:
+                scan_schedule.delivery(ident,'failed'); raise
+            scan_schedule.delivery(ident,'sent'); return
+        enabled,minute,day,result=scan_schedule.state()
+        await m.answer(f"Quét file 72 giờ: {'Bật' if enabled else 'Tắt'} | {scan_schedule.text()} (UTC+7)\nLần tự động: {day or 'Chưa có'} | {result or '-'}\nBáo cáo tự động gửi Owner. /scanhour HH:MM | /scanstatus")
+    async def scan_worker():
+        while True:
+            try:
+                if not scan_lock.locked() and scan_schedule.claim(datetime.now(VN)):
+                    text=await scan_report()
+                    ident=scan_schedule.record('auto',text)
+                    try:
+                        await bot.send_message(owner,text)
+                    except Exception:
+                        scan_schedule.delivery(ident,'failed'); raise
+                    scan_schedule.delivery(ident,'sent')
+                    scan_schedule.finish('sent')
+            except Exception as exc:
+                scan_schedule.finish('failed')
+                log.warning('Scheduled scan failed: %s',type(exc).__name__)
+            await asyncio.sleep(30)
     @dp.message(Command('keywords','keyword','delkeyword','keywordcatalog','rdlabels','rdlabel','sharedaudit','sharedstats'), F.from_user)
     async def shared_command(m: Message):
         uid=m.from_user.id
@@ -359,12 +633,14 @@ async def main():
     admin_commands = {'pending','approve','reject','ban','unban','setrole','approvegroup','revokegroup','users','publish','unpublish','audit','admin','groupusers','userstats'}
     # Only owner-reviewed, authorized summaries are visible to other users.
     def public_menu():
-        return 'ASTRIX V23 | Kiến thức được duyệt\n/latest - Tin mới\n/search từ khóa\n/save ID | /saved | /unsave ID\n/profile | /license | /version'
+        return 'ASTRIX STABLE FULL | Kiến thức được duyệt\n/latest - Tin mới\n/search từ khóa\n/save ID | /saved | /unsave ID\n/profile | /license | /version'
     def admin_text(role):
         text = 'TRUNG TÂM QUẢN TRỊ TELEGRAM\n/pending — Chờ duyệt\n/users — Thành viên\n/groupusers — Nhóm sử dụng\n/userstats — Thống kê quyền\n/approve ID | /reject ID\n/approvegroup ID | /revokegroup ID'
-        text += '\n/keywords | /keyword | /delkeyword | /keywordcatalog\n/sharedstats | /rdlabels | /rdlabel'
+        text += '\n/enterprise — Quản trị | /admin60'
+        if role=='owner': text += '\n/fulladmin — Menu tổng hợp | /backupcloud confirm | /cmdcaps ID'
+        text += '\n/keywords | /keyword | /delkeyword | /keywordcatalog\n/sharedstats | /rdlabels | /rdlabel\n/scanstatus | /scanhour HH:MM | /scanhistory\n/scanmenu | /scantimes | /filterquality | /grantdays | /myexpiry'
         if role in ('owner','admin'): text += '\n/ban ID | /unban ID | /sharedaudit'
-        if role == 'owner': text += '\n/setrole ID admin|manager|user\n/publish ID | /unpublish ID\n/audit | /license\n/menu — Cấu hình hệ thống\n/configcheck | /backup | /dbcheck'
+        if role == 'owner': text += '\n/setrole ID admin|manager|user\n/publish ID | /unpublish ID\n/audit | /license\n/menu — Cấu hình hệ thống\n/configcheck | /backup | /dbcheck\n/scanon confirm | /scanoff | /scannow | /scanlast'
         return text
     @dp.message(Command(*public_commands), F.from_user)
     async def multi(m: Message):
@@ -382,7 +658,7 @@ async def main():
             raise SkipHandler()
         if not access.rate(uid, 30 if role=='owner' else 10): return
         if cmd=='license':
-            await m.answer('Astrix Intel Bot V23 | Quản lý: Owner do triển khai chỉ định. Quyền sử dụng do ban quản trị duyệt. Tôn trọng bản quyền và không chia sẻ nội dung nguồn khi chưa được phép.'); return
+            await m.answer('Astrix Stable Full | Quản lý: Owner do triển khai chỉ định. Quyền sử dụng do ban quản trị duyệt. Tôn trọng bản quyền và không chia sẻ nội dung nguồn khi chưa được phép.'); return
         if cmd=='groupid' and group:
             await m.answer(f'ID nhóm: {m.chat.id}'); return
         if cmd=='grouprequest' and group:
@@ -439,14 +715,14 @@ async def main():
             await m.answer('Nhóm chưa được duyệt. Quản trị viên nhóm gửi /grouprequest.'); return
         if not role:
             if private and access.request(uid):
-                with contextlib.suppress(Exception): await bot.send_message(owner,f'Yêu cầu thành viên {uid}\n/approve {uid} | /reject {uid}')
+                with contextlib.suppress(Exception): await bot.send_message(owner,f'Yêu cầu thành viên {uid}\n/approve {uid} | /reject {uid}',reply_markup=approval_markup(uid))
             await m.answer('Trạng thái: '+access.status(uid)+'. Yêu cầu sử dụng qua chat riêng với bot; cần quản trị duyệt.'); return
         if cmd in ('start','menu','help','request'):
             extra = '\nQuản lý: /admin /pending /users /approve /reject /approvegroup /revokegroup' if private and role in ('admin','manager') else ''
             if private and role=='admin': extra += ' /ban /unban'
             await m.answer(public_menu()+extra); return
         if cmd=='profile': await m.answer(f'ID: {uid}\nVai trò: {role}'); return
-        if cmd=='version': await m.answer('Astrix V23 Cloud Multi-User'); return
+        if cmd=='version': await m.answer('Astrix Stable Full Cloud Multi-User'); return
         if cmd in ('save','unsave'):
             if not private: await m.answer('Dùng chat riêng để lưu tin.'); return
             if not arg.isdigit() or len(arg)>18: await m.answer('/'+cmd+' ID'); return
@@ -486,7 +762,7 @@ async def main():
     def backup():
         folder = ROOT / 'backups'; folder.mkdir(exist_ok=True)
         path = folder / (datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.db')
-        with sqlite3.connect(path) as dest: db.backup(dest)
+        with contextlib.closing(sqlite3.connect(path)) as dest, dest: db.backup(dest)
         files = sorted((f for f in folder.glob('*.db') if re.fullmatch(r'\d{8}_\d{6}_\d{6}\.db', f.name)), reverse=True)
         for old in files[max(1, int(cfg['backup_keep'])):]:
             if re.fullmatch(r'\d{8}_\d{6}_\d{6}\.db', old.name):
@@ -494,10 +770,18 @@ async def main():
         return path
     async def maintenance():
         while True:
-            now = datetime.now()
+            now = datetime.now(VN)
             if now.hour >= cfg['report_hour'] and not db.execute('SELECT 1 FROM maintenance_log WHERE day=?',(now.date().isoformat(),)).fetchone():
                 try:
+                    from backup_v60 import snapshot
+                    from release_storage import prune_snapshots
+                    save_config()
                     backup()
+                    snapshot(ROOT)
+                    prune_snapshots(ROOT, cfg['backup_keep'])
+                    if cfg.get('encrypted_backup_auto'):
+                        try: await send_encrypted_backup()
+                        except Exception as exc: log.warning('Encrypted backup failed: %s', type(exc).__name__)
                     if cfg['daily_report']: await bot.send_message(owner,report())
                     if cfg['rd_daily'] and cfg['rd_mode']: await bot.send_message(owner,rd_stats(1))
                     db.execute('INSERT OR IGNORE INTO maintenance_log VALUES (?)',(now.date().isoformat(),)); db.commit()
@@ -505,10 +789,17 @@ async def main():
             await asyncio.sleep(60)
     async def action(key, arg=''):
         if key=='report': return report()
-        if key=='backup': return 'Đã sao lưu: '+backup().name
+        if key=='backup':
+            from backup_v60 import snapshot
+            from release_storage import prune_snapshots
+            save_config()
+            backup()
+            path = snapshot(ROOT)
+            prune_snapshots(ROOT, cfg['backup_keep'])
+            return 'Đã sao lưu database + cấu hình: '+path.name
         if key=='daily':
             cfg['daily_report']=not cfg['daily_report']; save_config()
-            return f"Báo cáo tự động: {cfg['daily_report']} | {cfg['report_hour']}:00 (giờ máy)"
+            return f"Báo cáo tự động: {cfg['daily_report']} | {cfg['report_hour']}:00 (UTC+7)"
         if key=='quota':
             if arg:
                 if not arg.isdecimal() or not 1<=int(arg)<=10000: return 'Dùng /quota 200 (1–10000)'
@@ -543,7 +834,7 @@ async def main():
         return text, InlineKeyboardMarkup(inline_keyboard=([buttons] if buttons else [])+[[InlineKeyboardButton(text='🏠 Menu',callback_data='home')]])
     def dashboard():
         total = db.execute('SELECT count(*) FROM intel').fetchone()[0]
-        return f"ASTRIX INTEL V23 | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
+        return f"ASTRIX INTEL V50 | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
     def view(key, arg=''):
         if key == 'help': return '\n'.join('/'+k+' — '+v for k,v in commands.items())+'\nVí dụ: /save 12 | /category UPDATE | /search Python'
         if key == 'health': return f"Thời gian chạy: {int(time.monotonic()-started)} giây\nHàng đợi: {queue.qsize()}\nTin nhận: {counters['received']}\nKhớp từ khóa: {counters['matched']}\nLỗi AI: {counters['errors']}\nTin mới lưu: {counters['saved']}\nGemini đã cấu hình: {'Có' if ai else 'Không'}"
@@ -694,7 +985,7 @@ async def main():
     commands['managewords'] = 'Quản lý từ khóa bằng nút bấm'
     def version_info():
         import sys
-        return f"Astrix V23 | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
+        return f"Astrix Stable Full | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
     def word_page(offset=0):
         words = cfg['keywords']
         offset = max(0, min(offset, max(0, (len(words)-1)//8*8)))
@@ -733,7 +1024,7 @@ async def main():
             cfg['file_detection']=not cfg['file_detection']; save_config()
         if key == 'dbcheck':
             def check():
-                with sqlite3.connect(ROOT / 'intel.db') as conn:
+                with contextlib.closing(sqlite3.connect(ROOT / 'intel.db')) as conn, conn:
                     return conn.execute('PRAGMA integrity_check').fetchmany(10)
             result=await asyncio.to_thread(check)
             await m.answer('SQLite: '+ ('OK' if result == [('ok',)] else 'Phát hiện lỗi; kiểm tra bản sao lưu.')); return
@@ -887,7 +1178,7 @@ async def main():
             raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
             method, target, _ = raw.split(b'\r\n',1)[0].decode('ascii').split(' ')
             if method in ('GET','HEAD') and target == '/healthz':
-                status = b'200 OK' if client.is_connected() and polling is not None and not polling.done() else b'503 Service Unavailable'
+                status = b'200 OK' if client.is_connected() and polling is not None and not polling.done() and all(t is not None and not t.done() for t in (task, upkeep, notifier, scanner, enterprise_task, monitor)) else b'503 Service Unavailable'
             else:
                 status = b'404 Not Found'
             writer.write(b'HTTP/1.1 '+status+b'\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n')
@@ -1002,6 +1293,9 @@ async def main():
     task = None
     upkeep = None
     notifier = None
+    scanner = None
+    enterprise_task = None
+    monitor = None
     try:
         if session:
             await client.connect()
@@ -1012,12 +1306,17 @@ async def main():
         await refresh()
         commands.update({'admin':'Trung tam quan tri', 'groupusers':'Nhom su dung bot', 'userstats':'Thong ke quyen', 'pending':'Yeu cau cho duyet','users':'Danh sach thanh vien','approve':'Duyet thanh vien','reject':'Tu choi thanh vien','ban':'Khoa thanh vien','unban':'Cho phep xin duyet lai','setrole':'Phan quyen thanh vien','approvegroup':'Duyet nhom su dung','revokegroup':'Thu hoi quyen nhom','publish':'Cong bo tin da kiem tra','unpublish':'Go tin cong bo','audit':'Nhat ky phan quyen','license':'Quyen su dung'})
         commands.update({'keywordcatalog':'Danh muc tu khoa an toan','rdlabels':'Nhan bao cao phong thu','rdlabel':'Ghi nhan nhan phong thu','sharedaudit':'Nhat ky cau hinh chung','sharedstats':'Thong ke chung'})
-        await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in commands.items()],scope=BotCommandScopeChat(chat_id=owner))
+        commands.update({'scanstatus':'Lich quet file 72 gio','scanhour':'Dat gio quet Viet Nam','scanon':'Bat quet metadata','scanoff':'Tat quet','scannow':'Quet metadata ngay','scanhistory':'Lich su quet','scanlast':'Bao cao quet gan nhat'})
+        commands.update({'admin60':'Quan tri V60','myplan':'Goi thanh vien','mytickets':'Yeu cau cua toi','auditpage':'Nhat ky theo trang','storagecheck':'Kiem tra luu tru','cap':'Gioi han quyen','setplan':'Goi thanh vien'})
+        commands.update({'enterprise':'Quan tri V60','licensecode':'Ma gia han','periodstats':'Bao cao 7 va 30 ngay','cloudcheck':'Kiem tra cloud','scanmenu':'Menu lich quet','scantimes':'Nhieu khung gio','filterquality':'Chi so bo loc','grantdays':'Thoi han thanh vien','myexpiry':'Han su dung'})
+        await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in list(commands.items())[:100]],scope=BotCommandScopeChat(chat_id=owner))
         await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in {"start":"Dang ky su dung", "menu":"Menu", "latest":"Tin da duyet", "search":"Tim kiem", "saved":"Tin da luu", "profile":"Tai khoan", "grouprequest":"Yeu cau duyet nhom", "license":"Quyen su dung"}.items()])
         if CLOUD:
             web_server=await asyncio.start_server(web_handler, '0.0.0.0' if CLOUD else '127.0.0.1', int(os.getenv('PORT','8765')), limit=8192)
         task = asyncio.create_task(worker())
         upkeep = asyncio.create_task(maintenance())
+        scanner = asyncio.create_task(scan_worker())
+        enterprise_task = asyncio.create_task(enterprise_worker())
         notifier = asyncio.create_task(notification_worker())
         monitor = asyncio.create_task(resource_worker())
         polling = asyncio.create_task(dp.start_polling(bot, handle_signals=False, close_bot_session=False))
@@ -1027,7 +1326,7 @@ async def main():
             loop.add_signal_handler(signal.SIGTERM, stop.set)
         stopper = asyncio.create_task(stop.wait())
         try:
-            done, _ = await asyncio.wait([polling, task, upkeep, notifier, monitor, stopper], return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait([polling, task, upkeep, notifier, monitor, scanner, enterprise_task, stopper], return_when=asyncio.FIRST_COMPLETED)
             if stopper in done: return
             if polling not in done:
                 raise RuntimeError('Background worker stopped')
@@ -1043,6 +1342,15 @@ async def main():
     finally:
         if web_server:
             web_server.close(); await web_server.wait_closed()
+        if monitor:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+        if enterprise_task:
+            enterprise_task.cancel()
+            await asyncio.gather(enterprise_task,return_exceptions=True)
+        if scanner:
+            scanner.cancel()
+            await asyncio.gather(scanner,return_exceptions=True)
         if notifier:
             notifier.cancel()
             await asyncio.gather(notifier,return_exceptions=True)

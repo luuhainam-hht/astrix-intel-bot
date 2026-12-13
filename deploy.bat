@@ -24,10 +24,18 @@ set "STEP=Check existing staged changes"
 echo [2/5] %STEP%
 git diff --cached --quiet
 if errorlevel 1 (echo Existing staged changes detected. Review and commit or unstage them first. & goto fail)
+set "STEP=Offline preflight"
+where python >nul 2>&1
+if not errorlevel 1 (
+  python -m unittest discover -v || goto fail
+  python -m py_compile main.py || goto fail
+) else (
+  echo Python not on PATH. GitHub Actions will check the source.
+)
 set "STEP=Stage source files"
 echo [3/5] %STEP%
 rem Git ignore rules apply to untracked files. Only source patterns are staged.
-for %%P in ("*.py" "*.md" "*.bat" "*.sh" "*.html" "*.css" "*.js" "*.ts" "*.toml" "requirements*.txt" "render.yaml" "render.yml" "Dockerfile" ".gitignore" ".env.example" "*.example.json" "*.example.yaml") do (
+for %%P in ("*.py" "*.md" "*.bat" "*.sh" "*.html" "*.css" "*.js" "*.ts" "*.toml" "requirements*.txt" "render.yaml" "render.yml" ".github/workflows/check.yml" "Dockerfile" ".gitignore" ".env.example" "*.example.json" "*.example.yaml") do (
   call :stage "%%~P"
   if errorlevel 1 goto fail
 )
