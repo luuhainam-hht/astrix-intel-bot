@@ -119,3 +119,11 @@ Database và config lưu trên persistent disk. Không tự di chuyển dữ li�
 
 ## V20.1
 Xóa ASTRIX_WEB_PASSWORD khỏi Environment sau khi deploy thành công. Không thay đổi OWNER_ID, bot token hoặc session. Không có HTTP quản trị; mọi đường dẫn ngoài /healthz trả 404. Các bí mật triển khai vẫn quản lý tại Render, phục hồi database vẫn chạy offline bằng recovery_v19.py. /admin, /groupusers, /userstats chỉ dùng trong chat riêng của quản trị viên.
+
+## V21-V23 (combined)
+- Owner/Admin/Manager share one benign keyword configuration and aggregate R&D reports, via private Telegram chat only.
+- /keywords, /keyword, /delkeyword, /keywordcatalog, /sharedstats, /rdlabels, /rdlabel.
+- Owner/Admin: /sharedaudit. Role assignments, private source groups, publication, system settings and backups remain Owner-only.
+- First start migrates keyword settings to the supported safe vocabulary, adds defaults once, and retains existing access tables. Unsupported old keywords are removed from active filters.
+- Risk labels are manually counted only; they do not trigger source scanning, forwarding or download. Existing AI safety checks remain enabled.
+- Persistent disk is required for durable access records and config. No new environment variables. Keep /healthz. No web admin.

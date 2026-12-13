@@ -336,14 +336,34 @@ async def main():
         return f"Gemini nghỉ sau lỗi: {cooldown}s\n" + '\n'.join([f"Nhóm đã kết nối: {len(allowed)}/{len(cfg['groups'])}", f"Hàng đợi: {queue.qsize()}/{queue.maxsize}", f"Gemini: {usage()}/{cfg['daily_limit']}"] + [f"{label}: {counters[key]}" for key,label in [('received','Đã nhận'),('matched','Khớp từ khóa'),('spam','Loại trừ'),('commercial','Bài bán hàng đã bỏ qua'),('duplicate','Trùng'),('dropped','Quá tải'),('rejected','Không được phân loại'),('errors','Lỗi AI'),('saved','Đã lưu')]])
     from access_v20 import Access
     access = Access(db, owner)
+    from shared_v23 import Shared, SAFE_WORDS
+    shared = Shared(db, access, cfg, save_config)
+    @dp.message(Command('keywords','keyword','delkeyword','keywordcatalog','rdlabels','rdlabel','sharedaudit','sharedstats'), F.from_user)
+    async def shared_command(m: Message):
+        uid=m.from_user.id
+        if m.chat.type!='private' or m.from_user.is_bot or m.sender_chat or not shared.permitted(uid): return
+        if not access.rate(uid,30 if uid==owner else 10): return
+        cmd,_,arg=(m.text or '').partition(' ')
+        cmd=cmd.split('@')[0].lstrip('/'); arg=arg.strip()
+        if cmd=='keywords': await send_pages(m,'Từ khóa chung:\n'+'\n'.join(cfg['keywords'])+'\n/keyword từ khóa | /delkeyword từ khóa'); return
+        if cmd=='keywordcatalog': await send_pages(m,'Danh mục từ khóa kỹ thuật an toàn:\n'+' | '.join(sorted(SAFE_WORDS))); return
+        if cmd in ('keyword','delkeyword'):
+            _,text=shared.keyword(uid,arg,cmd=='delkeyword'); await m.answer(text); return
+        if cmd=='rdlabels': await m.answer('Nhãn báo cáo phòng thủ thủ công (7 ngày UTC):\n'+shared.label_stats()+'\n/rdlabel nhãn — chỉ lưu số đếm, không lưu nội dung hoặc nguồn.'); return
+        if cmd=='rdlabel': await m.answer('Đã ghi nhận nhãn phòng thủ.' if shared.label(uid,arg) else 'Nhãn không hợp lệ. Dùng /rdlabels.'); return
+        if cmd=='sharedstats': await m.answer(rd_stats()+'\nTừ khóa chung: '+str(len(cfg['keywords']))+'\nTin công bố: '+str(db.execute('SELECT count(*) FROM v20_public').fetchone()[0])); return
+        if cmd=='sharedaudit':
+            if access.role(uid) not in ('owner','admin'): return
+            await send_pages(m,'Nhật ký cấu hình chung:\n'+('\n'.join(f'{at} | {actor} | {action} | {value}' for at,actor,action,value in db.execute('SELECT at,actor,action,value FROM v23_config_audit ORDER BY rowid DESC LIMIT 30')) or 'Chưa có dữ liệu'))
     public_commands = ('start','menu','help','latest','search','saved','save','unsave','version','profile','request','grouprequest','groupid','license','pending','approve','reject','ban','unban','setrole','approvegroup','revokegroup','users','publish','unpublish','audit','admin','groupusers','userstats')
     admin_commands = {'pending','approve','reject','ban','unban','setrole','approvegroup','revokegroup','users','publish','unpublish','audit','admin','groupusers','userstats'}
     # Only owner-reviewed, authorized summaries are visible to other users.
     def public_menu():
-        return 'ASTRIX V20.1 | Kiến thức được duyệt\n/latest - Tin mới\n/search từ khóa\n/save ID | /saved | /unsave ID\n/profile | /license | /version'
+        return 'ASTRIX V23 | Kiến thức được duyệt\n/latest - Tin mới\n/search từ khóa\n/save ID | /saved | /unsave ID\n/profile | /license | /version'
     def admin_text(role):
         text = 'TRUNG TÂM QUẢN TRỊ TELEGRAM\n/pending — Chờ duyệt\n/users — Thành viên\n/groupusers — Nhóm sử dụng\n/userstats — Thống kê quyền\n/approve ID | /reject ID\n/approvegroup ID | /revokegroup ID'
-        if role in ('owner','admin'): text += '\n/ban ID | /unban ID'
+        text += '\n/keywords | /keyword | /delkeyword | /keywordcatalog\n/sharedstats | /rdlabels | /rdlabel'
+        if role in ('owner','admin'): text += '\n/ban ID | /unban ID | /sharedaudit'
         if role == 'owner': text += '\n/setrole ID admin|manager|user\n/publish ID | /unpublish ID\n/audit | /license\n/menu — Cấu hình hệ thống\n/configcheck | /backup | /dbcheck'
         return text
     @dp.message(Command(*public_commands), F.from_user)
@@ -362,7 +382,7 @@ async def main():
             raise SkipHandler()
         if not access.rate(uid, 30 if role=='owner' else 10): return
         if cmd=='license':
-            await m.answer('Astrix Intel Bot V20.1 | Quản lý: Owner do triển khai chỉ định. Quyền sử dụng do ban quản trị duyệt. Tôn trọng bản quyền và không chia sẻ nội dung nguồn khi chưa được phép.'); return
+            await m.answer('Astrix Intel Bot V23 | Quản lý: Owner do triển khai chỉ định. Quyền sử dụng do ban quản trị duyệt. Tôn trọng bản quyền và không chia sẻ nội dung nguồn khi chưa được phép.'); return
         if cmd=='groupid' and group:
             await m.answer(f'ID nhóm: {m.chat.id}'); return
         if cmd=='grouprequest' and group:
@@ -426,7 +446,7 @@ async def main():
             if private and role=='admin': extra += ' /ban /unban'
             await m.answer(public_menu()+extra); return
         if cmd=='profile': await m.answer(f'ID: {uid}\nVai trò: {role}'); return
-        if cmd=='version': await m.answer('Astrix V20.1 Cloud Multi-User'); return
+        if cmd=='version': await m.answer('Astrix V23 Cloud Multi-User'); return
         if cmd in ('save','unsave'):
             if not private: await m.answer('Dùng chat riêng để lưu tin.'); return
             if not arg.isdigit() or len(arg)>18: await m.answer('/'+cmd+' ID'); return
@@ -523,7 +543,7 @@ async def main():
         return text, InlineKeyboardMarkup(inline_keyboard=([buttons] if buttons else [])+[[InlineKeyboardButton(text='🏠 Menu',callback_data='home')]])
     def dashboard():
         total = db.execute('SELECT count(*) FROM intel').fetchone()[0]
-        return f"ASTRIX INTEL V20.1 | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
+        return f"ASTRIX INTEL V23 | Gemini\n━━━━━━━━━━━━━━━━\nNhóm hoạt động: {len(allowed)}\nTin đã lưu hệ thống: {total}\nAI: {'Bật' if cfg['ai_enabled'] else 'Tắt'} | Điểm: {cfg['min_score']}/100\nThông báo: {'Bật' if cfg['notifications'] else 'Tắt'}"
     def view(key, arg=''):
         if key == 'help': return '\n'.join('/'+k+' — '+v for k,v in commands.items())+'\nVí dụ: /save 12 | /category UPDATE | /search Python'
         if key == 'health': return f"Thời gian chạy: {int(time.monotonic()-started)} giây\nHàng đợi: {queue.qsize()}\nTin nhận: {counters['received']}\nKhớp từ khóa: {counters['matched']}\nLỗi AI: {counters['errors']}\nTin mới lưu: {counters['saved']}\nGemini đã cấu hình: {'Có' if ai else 'Không'}"
@@ -674,7 +694,7 @@ async def main():
     commands['managewords'] = 'Quản lý từ khóa bằng nút bấm'
     def version_info():
         import sys
-        return f"Astrix V20.1 | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
+        return f"Astrix V23 | Python {sys.version.split()[0]} | SQLite {sqlite3.sqlite_version}"
     def word_page(offset=0):
         words = cfg['keywords']
         offset = max(0, min(offset, max(0, (len(words)-1)//8*8)))
@@ -905,8 +925,8 @@ async def main():
             await q.message.edit_text(text,reply_markup=markup); return
         if key.startswith('kwdel:'):
             token=key[6:]
-            cfg['keywords']=[w for w in cfg['keywords'] if hashlib.sha256(w.encode()).hexdigest()[:24]!=token]
-            save_config()
+            for word in list(cfg['keywords']):
+                if hashlib.sha256(word.encode()).hexdigest()[:24]==token: shared.keyword(owner,word,True)
             text, markup=word_page()
             await q.message.edit_text(text,reply_markup=markup); return
         if key == 'integrity':
@@ -991,6 +1011,7 @@ async def main():
             await client.start()
         await refresh()
         commands.update({'admin':'Trung tam quan tri', 'groupusers':'Nhom su dung bot', 'userstats':'Thong ke quyen', 'pending':'Yeu cau cho duyet','users':'Danh sach thanh vien','approve':'Duyet thanh vien','reject':'Tu choi thanh vien','ban':'Khoa thanh vien','unban':'Cho phep xin duyet lai','setrole':'Phan quyen thanh vien','approvegroup':'Duyet nhom su dung','revokegroup':'Thu hoi quyen nhom','publish':'Cong bo tin da kiem tra','unpublish':'Go tin cong bo','audit':'Nhat ky phan quyen','license':'Quyen su dung'})
+        commands.update({'keywordcatalog':'Danh muc tu khoa an toan','rdlabels':'Nhan bao cao phong thu','rdlabel':'Ghi nhan nhan phong thu','sharedaudit':'Nhat ky cau hinh chung','sharedstats':'Thong ke chung'})
         await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in commands.items()],scope=BotCommandScopeChat(chat_id=owner))
         await bot.set_my_commands([BotCommand(command=k,description=v) for k,v in {"start":"Dang ky su dung", "menu":"Menu", "latest":"Tin da duyet", "search":"Tim kiem", "saved":"Tin da luu", "profile":"Tai khoan", "grouprequest":"Yeu cau duyet nhom", "license":"Quyen su dung"}.items()])
         if CLOUD:
