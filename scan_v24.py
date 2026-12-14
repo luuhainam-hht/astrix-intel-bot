@@ -15,6 +15,7 @@ class ScanSchedule:
         CREATE TABLE IF NOT EXISTS v25_scan_history (id INTEGER PRIMARY KEY, created TEXT NOT NULL, mode TEXT NOT NULL, report TEXT NOT NULL, delivery TEXT NOT NULL);''')
         db.execute("UPDATE v24_schedule SET result='interrupted' WHERE result='running'")
         db.execute("UPDATE v25_scan_history SET delivery='failed' WHERE delivery='pending'")
+        db.execute("UPDATE v25_scan_history SET delivery='ambiguous' WHERE delivery='sending'")
         db.commit()
     def state(self):
         return self.db.execute('SELECT enabled,minute,last_day,result FROM v24_schedule WHERE id=1').fetchone()

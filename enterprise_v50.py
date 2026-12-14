@@ -49,7 +49,14 @@ class Enterprise:
     def retry_candidates(self):
         return self.db.execute("SELECT h.id,h.report FROM v25_scan_history h LEFT JOIN v50_retry r ON h.id=r.id WHERE h.mode='auto' AND h.delivery='failed' AND COALESCE(r.attempts,0)<3 AND COALESCE(r.next_at,0)<=? ORDER BY h.id DESC LIMIT 1",(int(time.time()),)).fetchall()
     def claim_retry(self,ident):
-        with self.db: self.db.execute('INSERT INTO v50_retry VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1,next_at=excluded.next_at',(ident,int(time.time())+900))
+        now=int(time.time())
+        with self.db:
+            cur=self.db.execute("UPDATE v25_scan_history SET delivery='sending' WHERE id=? AND mode='auto' AND delivery='failed' AND NOT EXISTS(SELECT 1 FROM v50_retry r WHERE r.id=v25_scan_history.id AND (r.attempts>=3 OR r.next_at>?))",(ident,now))
+            if not cur.rowcount: return False
+            self.db.execute('INSERT INTO v50_retry VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET attempts=attempts+1,next_at=excluded.next_at',(ident,now+900))
+        return True
+    def fail_retry(self,ident):
+        with self.db: self.db.execute("UPDATE v25_scan_history SET delivery='failed' WHERE id=? AND delivery='sending'",(ident,))
     def ticket(self,uid,body):
         if not self.access.role(uid) or not 1<=len(body)<=300: return None
         if self.db.execute('SELECT count(*) FROM v50_tickets WHERE uid=? AND closed=0',(uid,)).fetchone()[0]>=2: return None

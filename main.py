@@ -111,6 +111,8 @@ async def main():
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('CREATE TABLE IF NOT EXISTS intel (id INTEGER PRIMARY KEY, digest TEXT UNIQUE, category TEXT, score INTEGER, summary TEXT, created TEXT DEFAULT CURRENT_TIMESTAMP)')
     db.commit()
+    from schema_migrations import migrate
+    migrate(db)
     db.execute('CREATE TABLE IF NOT EXISTS bookmarks (intel_id INTEGER PRIMARY KEY)')
     db.commit()
     counters = dict(received=0, matched=0, errors=0, saved=0)
@@ -561,9 +563,11 @@ async def main():
                     enterprise.mark_reminder(uid,expiry)
                 if scan_schedule.state()[0]:
                     for ident,text in enterprise.retry_candidates():
-                        enterprise.claim_retry(ident)
+                        if not enterprise.claim_retry(ident): continue
                         try: await bot.send_message(owner,text)
-                        except Exception: log.warning('Scan report retry failed')
+                        except Exception:
+                            enterprise.fail_retry(ident)
+                            log.warning('Scan report retry failed')
                         else: scan_schedule.delivery(ident,'sent')
             except Exception: log.warning('Enterprise maintenance failed')
             await asyncio.sleep(300)
