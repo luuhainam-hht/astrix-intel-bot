@@ -1,5 +1,5 @@
 """Menu definitions; navigation never executes a privileged command."""
-TITLE = 'ASTRIX INTEL | STABLE FULL 1.3'
+TITLE = 'ASTRIX INTEL | STABLE FULL 1.4'
 PAGES = {
  'news': ('Tin và thư viện', [('Tin mới','latest'),('Tin đã lưu','saved'),('Danh mục','categories'),('Thống kê','stats')], '/search từ khóa | /save ID | /publish ID | /unpublish ID'),
  'sources': ('Nhóm nguồn', [('Nhóm theo dõi','groups'),('Danh sách nhóm','listgroups'),('Thêm hàng loạt','addall'),('Xóa hàng loạt','clearall'),('Quản lý nhóm','gm:0')], '/addgroup ID | /delgroup ID | /syncgroups'),

@@ -1,5 +1,6 @@
 import asyncio
 from menu_stable import TITLE, owner_rows, page_rows, PAGES
+import control_ui as ui
 import contextlib
 import time
 from logging.handlers import RotatingFileHandler
@@ -20,7 +21,7 @@ from telethon.sessions import StringSession
 import signal
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeChat, ForceReply
 from google import genai
 from google.genai import types
 
@@ -486,7 +487,7 @@ async def main():
         except (ValueError, OverflowError):
             await q.answer('Dữ liệu không hợp lệ.',show_alert=True); return
         await q.answer()
-        with contextlib.suppress(Exception): await q.message.edit_text(text,reply_markup=access_markup(rows))
+        with contextlib.suppress(Exception): await q.message.edit_text(text,reply_markup=access_markup(rows+[[('Menu điều khiển','ui:home')]]))
     def approval_markup(uid):
         return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Duyệt',callback_data=f'v50approve:{uid}'),InlineKeyboardButton(text='Từ chối',callback_data=f'v50reject:{uid}')]])
     @dp.callback_query(F.data.startswith('v50approve:') | F.data.startswith('v50reject:'))
@@ -741,7 +742,7 @@ async def main():
         if cmd in admin_commands:
             if not private or role not in ('owner','admin','manager'): return
             if cmd=='admin':
-                await m.answer(admin_text(role), reply_markup=menu() if role=='owner' else access_pages_markup()); return
+                await m.answer(TITLE+' | Trung tâm quản trị\nChọn danh mục bên dưới. Quyền: '+role, reply_markup=menu() if role=='owner' else ui_root(role)); return
             if cmd=='groupusers':
                 text,rows=approval_ui.page(uid,'groups'); await m.answer(text,reply_markup=access_markup(rows)); return
             if cmd=='userstats':
@@ -785,9 +786,10 @@ async def main():
                 with contextlib.suppress(Exception): await bot.send_message(owner,f'Yêu cầu thành viên {uid}\n/approve {uid} | /reject {uid}',reply_markup=approval_markup(uid))
             await m.answer('Trạng thái: '+access.status(uid)+'. Yêu cầu sử dụng qua chat riêng với bot; cần quản trị duyệt.'); return
         if cmd in ('start','menu','help','request'):
+            if private: ui_pending.cancel(uid)
             extra = '\nQuản lý: /admin /pending /users /approve /reject /approvegroup /revokegroup' if private and role in ('admin','manager') else ''
             if private and role=='admin': extra += ' /ban /unban'
-            await m.answer(public_menu()+extra,reply_markup=access_pages_markup() if private and role in ('admin','manager') else None); return
+            await m.answer((TITLE+' | Chọn chức năng\nQuyền: '+role) if private else public_menu()+extra,reply_markup=ui_root(role) if private else None); return
         if cmd=='profile': await m.answer(f'ID: {uid}\nVai trò: {role}'); return
         if cmd=='version': await m.answer(TITLE); return
         if cmd in ('save','unsave'):
@@ -929,6 +931,7 @@ async def main():
     @dp.message(Command('start','menu'))
     async def start(m: Message):
         if m.from_user.id == owner and m.chat.type == 'private':
+            ui_pending.cancel(owner)
             await m.answer(dashboard(),reply_markup=menu())
     @dp.message(Command('addgroup','delgroup','keyword','search','delkeyword','score','listgroups','addall','clearall','syncgroups','keywords'))
     async def command(m: Message):
@@ -1257,6 +1260,176 @@ async def main():
             with contextlib.suppress(OSError): await writer.wait_closed()
     web_server=None
     polling=None
+    ui_pending = ui.Pending()
+    ui_handlers = {fn.__name__: fn for fn in (
+        scan_command, v30_command, shared_command, multi, enterprise_command,
+        admin60_command, full_command, v13_tools, v19_tools, v12_files,
+        command, v18_tools, rd_tools, rd_v17, v11_command, filterstats,
+        v14_tools, new_command, v5_command)}
+    # These handlers already account for rate limits; other owner-only handlers do not.
+    ui_rate_handlers = {'scan_command','v30_command','shared_command','multi','enterprise_command','admin60_command'}
+    def ui_root(role):
+        return access_markup(ui.root_rows(role))
+    def ui_page(uid, section):
+        role=access.role(uid)
+        if section not in ui.SECTIONS or role not in ui.SECTION_ROLES[section]:
+            return 'Không có quyền.', [[('Menu điều khiển','ui:home')]]
+        title, keys, extra=ui.SECTIONS[section]
+        buttons=[(ui.ROUTES[k].label,'ui:act:'+k) for k in keys if ui.allowed(ui.ROUTES[k],uid,access,restrictions)]
+        for label,data in extra:
+            if data.startswith('ui:page:') and role not in ui.SECTION_ROLES[data.split(':')[2]]: continue
+            if data.startswith('ui:pick:'):
+                kind=data.split(':')[2]
+                if kind in ('member','ticket') and role not in ui.ADMIN: continue
+                if kind=='staff' and uid!=owner: continue
+                if kind in ('addword','delword') and not access.can(uid,'keywords'): continue
+            buttons.append((label,data))
+        # Legacy owner tools remain accessible, but avoid duplicate manual scan and raw guides.
+        if uid==owner and section in PAGES:
+            for label,data in PAGES[section][1]:
+                if data=='stable_scan:ask' or data in {d for _,d in buttons}: continue
+                buttons.append((label,data))
+        rows=[buttons[i:i+2] for i in range(0,len(buttons),2)]
+        rows.append([('Quay lại','ui:page:'+ui.PARENTS[section] if section in ui.PARENTS else 'ui:home')])
+        if section=='scan': title+='\nLịch: '+scan_schedule.text()+' (UTC+7) | '+('Bật' if scan_schedule.state()[0] else 'Tắt')
+        if section=='ai': title+=f"\nĐiểm: {cfg['min_score']}/100 | API: {usage()}/{cfg['daily_limit']} | Báo cáo: {cfg['report_hour']:02}:00"
+        return title,rows
+    def ui_pick(uid,kind,offset):
+        role=access.role(uid)
+        if not 0<=offset<=100000 or role not in ui.STAFF: return None
+        items=[]; parent='words'
+        if kind in ('addword','delword'):
+            if not access.can(uid,'keywords') or not restrictions.allows(uid,'keyword' if kind=='addword' else 'delkeyword'): return None
+            for index,word in enumerate(sorted(SAFE_WORDS)):
+                if (word in cfg['keywords']) == (kind=='delword'):
+                    items.append((word,'ui:act:word.'+('add' if kind=='addword' else 'del')+'.'+str(index)))
+            items=items[offset:offset+11]
+        elif kind=='member':
+            if role not in ui.ADMIN or not access.can(uid,'members'): return None
+            parent='members'
+            items=[(str(i),'ui:member:'+str(i)) for i, in db.execute("SELECT id FROM v20_users WHERE status='approved' AND role='user' ORDER BY id LIMIT 11 OFFSET ?",(offset,))]
+        elif kind=='staff':
+            if uid!=owner: return None
+            parent='members'
+            items=[(str(i)+' | '+r,'ui:staff:'+str(i)) for i,r in db.execute("SELECT id,role FROM v20_users WHERE status='approved' AND role IN ('admin','manager') ORDER BY id LIMIT 11 OFFSET ?",(offset,))]
+        elif kind=='ticket':
+            if role not in ui.ADMIN or not restrictions.allows(uid,'closeticket'): return None
+            parent='license'
+            items=[('#'+str(i),'ui:act:ticket.'+str(i)) for i, in db.execute('SELECT id FROM v50_tickets WHERE closed=0 ORDER BY id LIMIT 11 OFFSET ?',(offset,))]
+        else: return None
+        rows=[[x] for x in items[:10]]; nav=[]
+        if offset: nav.append(('Trang trước',f'ui:pick:{kind}:{max(0,offset-10)}'))
+        if len(items)>10: nav.append(('Trang sau',f'ui:pick:{kind}:{offset+10}'))
+        if nav: rows.append(nav)
+        rows.append([('Quay lại','ui:page:'+parent)])
+        return ('Chọn một mục' if items else 'Không có mục phù hợp'),rows
+    async def ui_invoke(message, actor, key, arg=None):
+        route=ui.resolve(key,SAFE_WORDS)
+        uid=actor.id
+        if not route or actor.is_bot or message.chat.type!='private' or not ui.allowed(route,uid,access,restrictions):
+            await message.answer('Không có quyền hoặc thao tác không hợp lệ.'); return
+        if route.handler not in ui_rate_handlers and not access.rate(uid,30 if uid==owner else 10):
+            await message.answer('Quá nhiều yêu cầu. Thử lại sau.'); return
+        try:
+            await ui_handlers[route.handler](ui.Invocation(message,actor,route.command,route.arg if arg is None else arg))
+        except Exception as exc:
+            log.warning('Interactive action failed: %s',type(exc).__name__)
+            await message.answer('Thao tác thất bại. Kiểm tra trạng thái và thử lại.')
+        await message.answer('Chọn thao tác tiếp theo:',reply_markup=ui_root(access.role(uid)))
+    async def ui_nav(message,text,rows):
+        from aiogram.exceptions import TelegramBadRequest
+        try:
+            await message.edit_text(text,reply_markup=access_markup(rows))
+        except TelegramBadRequest as exc:
+            if 'message is not modified' not in str(exc).lower():
+                await message.answer(text,reply_markup=access_markup(rows))
+    @dp.callback_query(F.data.startswith('ui:'))
+    async def ui_callback(q: CallbackQuery):
+        uid=q.from_user.id; role=access.role(uid)
+        if not isinstance(q.message,Message) or q.message.chat.type!='private' or q.from_user.is_bot or not role:
+            await q.answer('Không có quyền.',show_alert=True); return
+        if len(q.data.encode('utf-8'))>64: await q.answer('Dữ liệu không hợp lệ.',show_alert=True); return
+        parts=q.data.split(':'); op=parts[1] if len(parts)>1 else ''
+        if op=='confirm' and len(parts)==3:
+            entry=ui_pending.take(uid,parts[2])
+            if not entry or entry[2]!='confirm': await q.answer('Xác nhận hết hạn hoặc đã dùng.',show_alert=True); return
+            await q.answer(); await ui_invoke(q.message,q.from_user,entry[3],entry[4]); return
+        if op=='act' and len(parts)==3:
+            route=ui.resolve(parts[2],SAFE_WORDS)
+            if not route or not ui.allowed(route,uid,access,restrictions): await q.answer('Không có quyền.',show_alert=True); return
+            if not route.confirm and not route.prompt:
+                ui_pending.cancel(uid); await q.answer(); await ui_invoke(q.message,q.from_user,parts[2]); return
+        if not access.rate(uid,30 if uid==owner else 10): await q.answer('Quá nhiều yêu cầu.',show_alert=True); return
+        await q.answer()
+        if op in ('home','cancel') and len(parts)==2:
+            ui_pending.cancel(uid)
+            await ui_nav(q.message,TITLE+' | Chọn chức năng',ui.root_rows(role)); return
+        if op=='page' and len(parts)==3:
+            ui_pending.cancel(uid); text,rows=ui_page(uid,parts[2]); await ui_nav(q.message,text,rows); return
+        if op=='pick' and len(parts)==4 and parts[3].isascii() and parts[3].isdigit() and len(parts[3])<=6:
+            ui_pending.cancel(uid); result=ui_pick(uid,parts[2],int(parts[3]))
+            if result: await ui_nav(q.message,result[0],result[1])
+            else: await q.message.answer('Không có quyền hoặc trang không hợp lệ.')
+            return
+        if op=='member' and len(parts)==3 and parts[2].isascii() and parts[2].isdigit() and len(parts[2])<=19:
+            target=int(parts[2])
+            if not 0<target<2**63 or role not in ui.ADMIN or not access.can(uid,'members') or not db.execute("SELECT 1 FROM v20_users WHERE id=? AND status='approved' AND role='user'",(target,)).fetchone():
+                await q.message.answer('Thành viên không hợp lệ hoặc không có quyền.'); return
+            ui_pending.cancel(uid); keys=['days.'+str(target)+'.'+n for n in ('7','30','90','180','365','0')]+['plan.'+str(target)+'.'+n for n in ('basic','vip','premium')]
+            rows=[]
+            for key in keys:
+                route=ui.resolve(key,SAFE_WORDS)
+                if ui.allowed(route,uid,access,restrictions): rows.append([(route.label,'ui:act:'+key)])
+            await ui_nav(q.message,'Thành viên '+str(target)+' | Chọn thời hạn hoặc gói. Cấp thời hạn sẽ tính lại từ hôm nay.',rows+[[('Quay lại','ui:pick:member:0')]]); return
+        if op in ('staff','rights') and len(parts)==(3 if op=='staff' else 4):
+            if uid!=owner or not parts[2].isascii() or not parts[2].isdigit() or len(parts[2])>19:
+                await q.message.answer('Không có quyền hoặc ID không hợp lệ.'); return
+            target=int(parts[2])
+            if not 0<target<2**63 or access.role(target) not in ('admin','manager'):
+                await q.message.answer('Quản trị viên không còn hoạt động.'); return
+            ui_pending.cancel(uid); rows=[]
+            if op=='staff':
+                names={'members':'Thành viên','groups':'Nhóm sử dụng','keywords':'Từ khóa'}
+                for name,label in names.items():
+                    on=access.can(target,name); state='off' if on else 'on'
+                    rows.append([(label+' | '+('Bật → Tắt' if on else 'Tắt → Bật'),f'ui:act:cap.{target}.{name}.{state}')])
+                rows += [[('Quyền từng lệnh',f'ui:rights:{target}:0')],[('Quay lại','ui:pick:staff:0')]]
+            else:
+                if not parts[3].isascii() or not parts[3].isdigit() or len(parts[3])>3: return
+                offset=int(parts[3]); names=sorted(DELEGATED)
+                if offset>=len(names): return
+                for name in names[offset:offset+8]:
+                    on=restrictions.allows(target,name); state='off' if on else 'on'
+                    rows.append([(name+' | '+('Bật → Tắt' if on else 'Tắt → Bật'),f'ui:act:cmdcap.{target}.{name}.{state}')])
+                nav=[]
+                if offset: nav.append(('Trang trước',f'ui:rights:{target}:{max(0,offset-8)}'))
+                if offset+8<len(names): nav.append(('Trang sau',f'ui:rights:{target}:{offset+8}'))
+                if nav: rows.append(nav)
+                rows.append([('Quay lại',f'ui:staff:{target}')])
+            await ui_nav(q.message,'Quyền của '+str(target)+' | Chọn để thay đổi. Không cấp quyền vượt vai trò.',rows); return
+        if op=='act' and len(parts)==3:
+            key=parts[2]; route=ui.resolve(key,SAFE_WORDS)
+            if route.prompt:
+                msg=await q.message.answer(route.prompt+'\nTrả lời trực tiếp tin nhắn này. Gửi /menu để hủy.',reply_markup=ForceReply(selective=True))
+                ui_pending.put(uid,'input',key,prompt_id=msg.message_id); return
+            token=ui_pending.put(uid,'confirm',key,route.arg)
+            await q.message.answer('Xác nhận: '+route.label+'?'+('\nChỉ tiếp tục nếu bạn được phép kiểm kê metadata các nhóm đã cấu hình.' if route.command in ('scanon','scannow') else ''),reply_markup=access_markup([[('Xác nhận','ui:confirm:'+token),('Hủy','ui:cancel')]])); return
+    @dp.message(F.chat.type=='private', F.text, F.reply_to_message)
+    async def ui_input(m: Message):
+        from aiogram.dispatcher.event.bases import SkipHandler
+        if not m.from_user or m.from_user.is_bot or m.sender_chat: raise SkipHandler()
+        uid=m.from_user.id; entry=ui_pending.get(uid)
+        if not entry or entry[2]!='input' or m.reply_to_message.message_id!=entry[5] or (m.text or '').startswith('/'):
+            raise SkipHandler()
+        ui_pending.take(uid,entry[1]); key=entry[3]; route=ui.resolve(key,SAFE_WORDS)
+        if not route or not ui.allowed(route,uid,access,restrictions): await m.answer('Quyền đã thay đổi.'); return
+        arg=m.text.strip(); limit=300 if route.command=='support' else 100
+        if not arg or len(arg)>limit or ('\n' in arg and route.command!='support'):
+            await m.answer('Nội dung không hợp lệ. Chọn lại chức năng.',reply_markup=ui_root(access.role(uid))); return
+        if route.command in ('keyword','delkeyword','scantimes'):
+            token=ui_pending.put(uid,'confirm',key,arg)
+            await m.answer('Xác nhận '+route.label+': '+arg+'?',reply_markup=access_markup([[('Xác nhận','ui:confirm:'+token),('Hủy','ui:cancel')]])); return
+        await ui_invoke(m,m.from_user,key,arg)
     @dp.callback_query()
     async def callback(q: CallbackQuery):
         if q.from_user.id != owner or not q.message or q.message.chat.type != 'private':
@@ -1266,8 +1439,9 @@ async def main():
         if key.startswith('stable:'):
             section=key.split(':',1)[1]
             if section not in PAGES: return
-            text, rows=page_rows(section)
-            await q.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=k) for t,k in row] for row in rows])); return
+            ui_pending.cancel(owner)
+            text, rows=ui_page(owner,section)
+            await q.message.edit_text(text, reply_markup=access_markup(rows)); return
         if key == 'admincenter':
             await q.message.answer(admin_text('owner')); return
         if key == 'system':
