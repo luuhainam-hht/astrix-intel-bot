@@ -1,0 +1,3 @@
+# Stable Full 1.2
+
+Owner: `/scannow confirm` runs a one-time authorized aggregate document metadata census without enabling the recurring schedule. `/scannow` prompts for confirmation if the schedule is disabled. `/scanmenu` and the Owner scan section offer a confirmation button. No new data collection, downloads, filenames, links or file contents. Existing bounds remain 72 hours, 50 groups, 200 documents per group and 120 seconds. Empty or disconnected group scope produces a diagnostic. `/scanstatus` shows connected/configured counts and current scan lock. Storage remains unchanged; this release does not fix ephemeral Render storage. Tests run on Linux with mocked manual scan; live Telegram and Render not tested.

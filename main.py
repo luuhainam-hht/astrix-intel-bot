@@ -524,8 +524,41 @@ async def main():
     async def scan_report():
         async with scan_lock:
             return await census(client, list(allowed), InputMessagesFilterDocument())
-    def schedule_menu():
-        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='08:00',callback_data='v30slot:08:00'),InlineKeyboardButton(text='20:00',callback_data='v30slot:20:00')],[InlineKeyboardButton(text='08:00 + 20:00',callback_data='v30slot:08:00 20:00')]])
+    async def manual_scan(message):
+        if scan_lock.locked():
+            await message.answer('Đang kiểm kê, không chạy trùng.'); return
+        async with scan_lock:
+            if not allowed:
+                await message.answer(f'Không có nhóm nguồn đã kết nối. Cấu hình: {len(cfg["groups"])}. Kiểm tra /listgroups và /diagnose.'); return
+            if not client.is_connected():
+                await message.answer('Telegram nguồn chưa kết nối. Kiểm tra /diagnose.'); return
+            await message.answer(f'Bắt đầu kiểm kê metadata 72 giờ: {len(allowed)} nhóm đã kết nối / {len(cfg["groups"])} cấu hình. Tối đa 120 giây. Không thay đổi lịch tự động.')
+            try:
+                text = await census(client, list(allowed), InputMessagesFilterDocument())
+            except Exception as exc:
+                log.warning('Manual census failed: %s', type(exc).__name__)
+                text = 'Kiểm kê thất bại. Kiểm tra Logs và /diagnose.'
+            ident = scan_schedule.record('manual', text)
+            try:
+                await message.answer(text)
+            except Exception:
+                scan_schedule.delivery(ident, 'failed'); raise
+            scan_schedule.delivery(ident, 'sent')
+    def manual_scan_menu():
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Xác nhận kiểm kê ngay',callback_data='stable_scan:confirm')]])
+    def schedule_menu(uid):
+        rows=[[InlineKeyboardButton(text='08:00',callback_data='v30slot:08:00'),InlineKeyboardButton(text='20:00',callback_data='v30slot:20:00')],[InlineKeyboardButton(text='08:00 + 20:00',callback_data='v30slot:08:00 20:00')]]
+        if uid == owner: rows.append([InlineKeyboardButton(text='Kiểm kê ngay',callback_data='stable_scan:ask')])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+    @dp.callback_query(F.data.startswith('stable_scan:'))
+    async def manual_scan_button(q: CallbackQuery):
+        if q.from_user.id != owner or not q.message or q.message.chat.type != 'private' or not access.rate(q.from_user.id):
+            await q.answer('Không có quyền',show_alert=True); return
+        await q.answer()
+        if q.data == 'stable_scan:ask':
+            await q.message.answer('Chỉ xác nhận nếu bạn được phép kiểm kê metadata các nhóm nguồn đang theo dõi.',reply_markup=manual_scan_menu())
+        elif q.data == 'stable_scan:confirm':
+            await manual_scan(q.message)
     @dp.callback_query(F.data.startswith('v30slot:'))
     async def slot_button(q: CallbackQuery):
         uid=q.from_user.id
@@ -545,7 +578,7 @@ async def main():
             expiry=membership.expiry(uid)
             await m.answer('Quyền: '+str(role or 'Không hoạt động')+' | '+(datetime.fromtimestamp(expiry,VN).strftime('%d/%m/%Y %H:%M UTC+7') if expiry else 'Không có hạn được đặt')); return
         if role not in ('owner','admin','manager'): return
-        if cmd=='scanmenu': await m.answer('Lịch chung: '+scan_schedule.text()+' (UTC+7). /scantimes HH:MM HH:MM (tối đa 3)',reply_markup=schedule_menu()); return
+        if cmd=='scanmenu': await m.answer('Lịch chung: '+scan_schedule.text()+' (UTC+7). /scantimes HH:MM HH:MM (tối đa 3)',reply_markup=schedule_menu(uid)); return
         if cmd=='scantimes':
             if not scan_schedule.set_slots(arg): await m.answer('Dùng /scantimes 08:00 20:00 (1–3 giờ)'); return
             access.audit(uid,'scan_slots',0); await m.answer('Đã lưu: '+scan_schedule.text()); return
@@ -581,18 +614,11 @@ async def main():
             access.audit(uid,'scanhour',0)
         elif cmd=='scannow':
             if uid!=owner: await m.answer('Chỉ Owner được chạy quét thủ công.'); return
-            if not scan_schedule.state()[0]: await m.answer('Chưa bật quét. /scanon confirm'); return
-            if scan_lock.locked(): await m.answer('Đang quét, không chạy trùng.'); return
-            await m.answer('Bắt đầu kiểm kê tài liệu 72 giờ gần nhất.')
-            text=await scan_report()
-            ident=scan_schedule.record('manual',text)
-            try:
-                await m.answer(text)
-            except Exception:
-                scan_schedule.delivery(ident,'failed'); raise
-            scan_schedule.delivery(ident,'sent'); return
+            if arg != 'confirm' and not scan_schedule.state()[0]:
+                await m.answer('Lịch tự động đang tắt. Xác nhận kiểm kê metadata một lần nếu được phép; không bật lịch tự động.', reply_markup=manual_scan_menu()); return
+            await manual_scan(m); return
         enabled,minute,day,result=scan_schedule.state()
-        await m.answer(f"Quét file 72 giờ: {'Bật' if enabled else 'Tắt'} | {scan_schedule.text()} (UTC+7)\nLần tự động: {day or 'Chưa có'} | {result or '-'}\nBáo cáo tự động gửi Owner. /scanhour HH:MM | /scanstatus")
+        await m.answer(f"Quét file 72 giờ: {'Bật' if enabled else 'Tắt'} | {scan_schedule.text()} (UTC+7)\nLần tự động: {day or 'Chưa có'} | {result or '-'}\nBáo cáo tự động gửi Owner. /scanhour HH:MM | /scannow confirm\nNhóm kết nối: {len(allowed)}/{len(cfg['groups'])} | Đang kiểm kê: {scan_lock.locked()}")
     async def scan_worker():
         while True:
             try:
