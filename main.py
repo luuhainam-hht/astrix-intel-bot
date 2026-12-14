@@ -353,6 +353,8 @@ async def main():
     admin60 = Admin60(db, access)
     from full_admin import CommandRestrictions, DELEGATED
     restrictions = CommandRestrictions(db, access)
+    from approval_ui import ApprovalUI
+    approval_ui = ApprovalUI(access, restrictions)
     from aiogram import BaseMiddleware
     class RestrictDelegated(BaseMiddleware):
         async def __call__(self, handler, event, data):
@@ -441,6 +443,50 @@ async def main():
             ok=len(args)==2 and admin60.set_plan(uid,target,args[1])
         else: return
         await m.answer('Đã cập nhật' if ok else 'Không có quyền hoặc tham số không hợp lệ')
+    def access_markup(rows):
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=k) for t,k in row] for row in rows]) if rows else None
+    def access_pages_markup():
+        return access_markup([[('Chờ duyệt','accessui:page:pending:0'),('Nhóm sử dụng','accessui:page:groups:0')],[('Thành viên','accessui:page:users:0')]])
+    @dp.callback_query(F.data.startswith('accessui:'))
+    async def access_ui_callback(q: CallbackQuery):
+        uid=q.from_user.id
+        if not q.message or q.message.chat.type!='private' or access.role(uid) not in ('owner','admin','manager') or not access.rate(uid,30 if uid==owner else 10):
+            await q.answer('Không có quyền hoặc quá nhiều yêu cầu.',show_alert=True); return
+        parts=q.data.split(':')
+        try:
+            if len(parts)==4 and parts[1]=='page':
+                text,rows=approval_ui.page(uid,parts[2],int(parts[3]))
+            elif len(parts)==5 and parts[1]=='detail':
+                mode,kind,target=parts[2],parts[3],int(parts[4])
+                required={'pending':'pending','groups':'groupusers','users':'users'}.get(mode)
+                if not required or not restrictions.allows(uid,required):
+                    await q.answer('Không có quyền.',show_alert=True); return
+                if kind not in ('u','g') or not -2**63<target<2**63: raise ValueError()
+                options=approval_ui.actions(uid,kind,target)
+                text=f'Quản lý {"nhóm" if kind=="g" else "thành viên"} {target}'+('\nChọn thao tác.' if options else '\nKhông có thao tác hợp lệ.')
+                rows=[[x] for x in options]+[[('Quay lại',f'accessui:page:{mode}:0')]]
+            elif len(parts)==5 and parts[1] in ('ask','do'):
+                stage,kind,target,action=parts[1],parts[2],int(parts[3]),parts[4]
+                if kind not in ('u','g') or not -2**63<target<2**63: raise ValueError()
+                options=approval_ui.actions(uid,kind,target)
+                label=next((label for label,data in options if data==f'accessui:ask:{kind}:{target}:{action}'),None)
+                if not label:
+                    await q.answer('Không có quyền hoặc yêu cầu đã được xử lý.',show_alert=True); return
+                if stage=='ask':
+                    text=f'Xác nhận: {label} | ID {target}?'
+                    rows=[[('Xác nhận',f'accessui:do:{kind}:{target}:{action}'),('Hủy',f'accessui:page:{"groups" if kind=="g" else "users"}:0')]]
+                else:
+                    if not approval_ui.apply(uid,kind,target,action):
+                        await q.answer('Không thể cập nhật yêu cầu.',show_alert=True); return
+                    text=f'Đã thực hiện: {label} | ID {target}'
+                    rows=[[('Danh sách chờ duyệt','accessui:page:pending:0'),('Quản lý tiếp',f'accessui:page:{"groups" if kind=="g" else "users"}:0')]]
+                    if kind=='u':
+                        with contextlib.suppress(Exception): await bot.send_message(target,'Trạng thái tài khoản: '+access.status(target))
+            else: raise ValueError()
+        except (ValueError, OverflowError):
+            await q.answer('Dữ liệu không hợp lệ.',show_alert=True); return
+        await q.answer()
+        with contextlib.suppress(Exception): await q.message.edit_text(text,reply_markup=access_markup(rows))
     def approval_markup(uid):
         return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Duyệt',callback_data=f'v50approve:{uid}'),InlineKeyboardButton(text='Từ chối',callback_data=f'v50reject:{uid}')]])
     @dp.callback_query(F.data.startswith('v50approve:') | F.data.startswith('v50reject:'))
@@ -690,22 +736,19 @@ async def main():
             if member.status not in ('administrator','creator'):
                 await m.answer('Chỉ quản trị viên Telegram của nhóm được gửi yêu cầu.'); return
             if access.group_request(m.chat.id,uid):
-                with contextlib.suppress(Exception): await bot.send_message(owner,f'Yêu cầu nhóm {m.chat.id}\n/approvegroup {m.chat.id} | /revokegroup {m.chat.id}')
+                with contextlib.suppress(Exception): await bot.send_message(owner,f'Yêu cầu nhóm {m.chat.id}\nChọn thao tác bên dưới.',reply_markup=access_markup([approval_ui.actions(owner,'g',m.chat.id)]))
             await m.answer('Nhóm đã được duyệt.' if access.group_ok(m.chat.id) else 'Yêu cầu nhóm đang chờ quản trị bot xử lý.'); return
         if cmd in admin_commands:
             if not private or role not in ('owner','admin','manager'): return
             if cmd=='admin':
-                await m.answer(admin_text(role), reply_markup=menu() if role=='owner' else None); return
+                await m.answer(admin_text(role), reply_markup=menu() if role=='owner' else access_pages_markup()); return
             if cmd=='groupusers':
-                await m.answer('Nhóm sử dụng bot:\n'+('\n'.join(f'{i} | {st}' for i,st in db.execute('SELECT id,status FROM v20_groups ORDER BY id LIMIT 50')) or 'Chưa có nhóm')); return
+                text,rows=approval_ui.page(uid,'groups'); await m.answer(text,reply_markup=access_markup(rows)); return
             if cmd=='userstats':
                 rows=db.execute('SELECT status,role,count(*) FROM v20_users GROUP BY status,role').fetchall()
                 await m.answer('Thống kê quyền:\n'+('\n'.join(f'{st} | {r}: {n}' for st,r,n in rows) or 'Chưa có thành viên')); return
-            if cmd=='pending':
-                rows=db.execute("SELECT id FROM v20_users WHERE status='pending' LIMIT 30").fetchall(); groups=db.execute("SELECT id FROM v20_groups WHERE status='pending' LIMIT 30").fetchall()
-                await m.answer('Chờ duyệt người dùng:\n'+('\n'.join(str(x[0]) for x in rows) or 'Không có')+'\nChờ duyệt nhóm:\n'+('\n'.join(str(x[0]) for x in groups) or 'Không có')); return
-            if cmd=='users':
-                await m.answer('\n'.join(f'{i} | {s} | {r}' for i,s,r in db.execute('SELECT id,status,role FROM v20_users ORDER BY id LIMIT 50')) or 'Chưa có thành viên'); return
+            if cmd in ('pending','users'):
+                text,rows=approval_ui.page(uid,cmd); await m.answer(text,reply_markup=access_markup(rows)); return
             if cmd=='audit':
                 if role!='owner': return
                 await m.answer('\n'.join(f'{a} | {b} | {c} | {d}' for a,b,c,d in db.execute('SELECT at,actor,action,target FROM v20_audit ORDER BY rowid DESC LIMIT 30')) or 'Chưa có nhật ký'); return
@@ -717,6 +760,7 @@ async def main():
             target=int(arg)
             if abs(target)>=2**63: return
             if cmd in ('approvegroup','revokegroup'):
+                if target>0: await m.answer('ID nhóm phải có dấu trừ. Dùng /pending để chọn nhóm bằng nút.'); return
                 ok=access.group_change(uid,target,cmd=='approvegroup')
             elif cmd in ('publish','unpublish'):
                 if role!='owner': return
@@ -743,7 +787,7 @@ async def main():
         if cmd in ('start','menu','help','request'):
             extra = '\nQuản lý: /admin /pending /users /approve /reject /approvegroup /revokegroup' if private and role in ('admin','manager') else ''
             if private and role=='admin': extra += ' /ban /unban'
-            await m.answer(public_menu()+extra); return
+            await m.answer(public_menu()+extra,reply_markup=access_pages_markup() if private and role in ('admin','manager') else None); return
         if cmd=='profile': await m.answer(f'ID: {uid}\nVai trò: {role}'); return
         if cmd=='version': await m.answer(TITLE); return
         if cmd in ('save','unsave'):
